@@ -1,0 +1,27 @@
+server:
+  address: 127.0.0.1
+  port: 17860
+spring:
+  application:
+    name: ai-agent-manage
+  threads:
+    virtual:
+      enabled: true
+  sql:
+    init:
+      # 建库与版本迁移统一由 DatabaseMigration 在业务连接开放之前执行。
+      mode: never
+  mvc:
+    log-request-details: false
+platform:
+  data-dir: ${LOCALAPPDATA:${user.home}}/AiAgentManage
+  codex-path: ${APPDATA:${user.home}}/npm/node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe
+  model: ""
+  allowed-origin: ""
+logging:
+  file:
+    name: ${platform.data-dir}/logs/platform.log
+  logback:
+    rollingpolicy:
+      max-file-size: 10MB
+      max-history: 7

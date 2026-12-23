@@ -1,0 +1,261 @@
+-- 只初始化全新数据库。已有库先检查 user_version，再执行对应的增量迁移。
+CREATE TABLE IF NOT EXISTS account_profile (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    host_id TEXT NOT NULL,
+    client_id TEXT,
+    subject TEXT,
+    credential BLOB
+);
+CREATE TABLE IF NOT EXISTS "agent" (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER DEFAULT (CAST(strftime('%s','now') || substr(strftime('%f','now'),4,3) AS INTEGER)),
+    updated_at INTEGER DEFAULT (CAST(strftime('%s','now') || substr(strftime('%f','now'),4,3) AS INTEGER)),
+    deleted_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS agent_memory (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agent(id),
+    kind TEXT NOT NULL CHECK (kind IN ('PREFERENCE', 'DECISION')),
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS conversation (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agent(id),
+    title TEXT NOT NULL,
+    thread_id TEXT UNIQUE,
+    created_at INTEGER NOT NULL,
+    archived_at INTEGER,
+    updated_at INTEGER,
+    UNIQUE (agent_id, id)
+);
+CREATE TABLE IF NOT EXISTS "task" (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL,
+    conversation_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','INTERRUPTING','INTERRUPTED',
+        'COMPLETED','CANCELLED','FAILED','PENDING_REVIEW','WAITING_APPROVAL','SAVING')),
+    turn_id TEXT,
+    goal TEXT NOT NULL,
+    progress TEXT NOT NULL DEFAULT '',
+    error_code TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    restart_paused INTEGER NOT NULL DEFAULT 0,
+    reviewed_at INTEGER,
+    review_result TEXT,
+    delivery_type TEXT NOT NULL DEFAULT 'TEXT' CHECK (delivery_type IN ('TEXT','MARKDOWN_FILE','TEXT_FILE')),
+    file_name TEXT,
+    model_finished_at INTEGER,
+    FOREIGN KEY (agent_id, conversation_id) REFERENCES conversation(agent_id, id),
+    UNIQUE (conversation_id, id)
+);
+CREATE TABLE IF NOT EXISTS message (
+    id INTEGER PRIMARY KEY,
+    conversation_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('USER','ASSISTANT')),
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    FOREIGN KEY (conversation_id, task_id) REFERENCES task(conversation_id, id)
+);
+INSERT OR IGNORE INTO agent (id, name, description, prompt)
+VALUES ('writer','写作助手','写作、润色和内容规划','根据用户给出的读者、风格和大纲撰写或润色文字。'),
+       ('designer','设计助手','视觉方案、配色和修图要求','整理视觉设计要求，提供文字方案。只交付文本，不得声称生成或修改了图片。');
+-- 每次修改范围都保留旧版本，只能按当前版本和精确内容执行。
+CREATE TABLE approval_request (
+    id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL REFERENCES task(id),
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('PENDING','APPROVED','REJECTED','SUPERSEDED','CANCELLED')),
+    delivery_type TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    content TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    UNIQUE (task_id, version)
+);
+CREATE TABLE task_artifact (
+    id TEXT PRIMARY KEY NOT NULL,
+    task_id TEXT NOT NULL UNIQUE REFERENCES task(id),
+    approval_id TEXT NOT NULL UNIQUE REFERENCES approval_request(id),
+    file_name TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE operation_log (
+    id INTEGER PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES task(id),
+    approval_id TEXT NOT NULL REFERENCES approval_request(id),
+    action TEXT NOT NULL,
+    result TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+-- event_key 保证重复回执及恢复流程不会重复投递同一事件。
+CREATE TABLE notification (
+    id TEXT PRIMARY KEY NOT NULL,
+    event_key TEXT NOT NULL UNIQUE,
+    type TEXT NOT NULL,
+    agent_id TEXT REFERENCES agent(id),
+    conversation_id TEXT REFERENCES conversation(id),
+    task_id TEXT REFERENCES task(id),
+    approval_id TEXT REFERENCES approval_request(id),
+    artifact_id TEXT REFERENCES task_artifact(id),
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    read_at INTEGER,
+    desktop_status TEXT NOT NULL CHECK (desktop_status IN ('DISABLED','PENDING','SUBMITTED','FAILED','UNAVAILABLE'))
+);
+CREATE TABLE notification_setting (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    desktop_enabled INTEGER NOT NULL DEFAULT 0,
+    task_completed INTEGER NOT NULL DEFAULT 1,
+    task_failed INTEGER NOT NULL DEFAULT 1,
+    task_interrupted INTEGER NOT NULL DEFAULT 0,
+    approval_required INTEGER NOT NULL DEFAULT 1,
+    review_required INTEGER NOT NULL DEFAULT 1,
+    auth_required INTEGER NOT NULL DEFAULT 1,
+    auth_state TEXT
+);
+INSERT OR IGNORE INTO notification_setting(id) VALUES (1);
+
+-- 历史任务与通知保留全部字段，旧任务默认为用户主动提交。
+ALTER TABLE task ADD COLUMN source_type TEXT NOT NULL DEFAULT 'USER'
+    CHECK (source_type IN ('USER','MONITOR','HANDOFF'));
+ALTER TABLE task ADD COLUMN source_id TEXT;
+
+CREATE TABLE monitor_rule (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agent(id),
+    name TEXT NOT NULL,
+    target TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK(direction IN ('BELOW','ABOVE')),
+    warning_threshold REAL NOT NULL,
+    critical_threshold REAL NOT NULL,
+    recovery_threshold REAL NOT NULL,
+    ttl_seconds INTEGER NOT NULL,
+    auto_analyze INTEGER NOT NULL DEFAULT 0,
+    goal TEXT NOT NULL,
+    desktop_enabled INTEGER NOT NULL DEFAULT 0,
+    stop_at INTEGER,
+    version INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('ENABLED','PAUSED','DISABLED','EXPIRED')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deleted_at INTEGER
+);
+CREATE TABLE monitor_event (
+    id TEXT PRIMARY KEY NOT NULL,
+    rule_id TEXT NOT NULL REFERENCES monitor_rule(id),
+    rule_version INTEGER NOT NULL,
+    cycle_id TEXT,
+    type TEXT NOT NULL CHECK(type IN ('WARNING','CRITICAL','RECOVERED','STALE')),
+    sample_id TEXT,
+    value REAL,
+    context TEXT NOT NULL,
+    observed_at INTEGER,
+    received_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+-- 高频样本只更新一条状态记录。只为关键变化写事件，保留有界的去重窗口。
+CREATE TABLE monitor_state (
+    rule_id TEXT PRIMARY KEY NOT NULL REFERENCES monitor_rule(id),
+    state TEXT NOT NULL CHECK(state IN ('WAITING_DATA','NORMAL','WARNING','CRITICAL','STALE')),
+    risk_level TEXT,
+    cycle_id TEXT,
+    current_event_id TEXT REFERENCES monitor_event(id),
+    sample_id TEXT,
+    value REAL,
+    context TEXT NOT NULL DEFAULT '{}',
+    observed_at INTEGER,
+    received_at INTEGER,
+    valid_until INTEGER,
+    recent_ids TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE monitor_advice (
+    id TEXT PRIMARY KEY NOT NULL,
+    rule_id TEXT NOT NULL REFERENCES monitor_rule(id),
+    event_id TEXT NOT NULL REFERENCES monitor_event(id),
+    attempt INTEGER NOT NULL,
+    task_id TEXT UNIQUE REFERENCES task(id),
+    status TEXT NOT NULL CHECK(status IN ('PENDING','GENERATING','VALID','EXPIRED','FAILED','SKIPPED')),
+    summary TEXT,
+    recommendation TEXT,
+    reason TEXT,
+    alternative TEXT,
+    error_code TEXT,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    expired_at INTEGER,
+    UNIQUE(event_id,attempt)
+);
+-- 预览在内存中过期。持久化的交接 ID 是已确认授权的幂等凭据。
+CREATE TABLE task_handoff (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_task_id TEXT NOT NULL REFERENCES task(id),
+    target_task_id TEXT NOT NULL UNIQUE REFERENCES task(id),
+    artifact_id TEXT REFERENCES task_artifact(id),
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    delivery_type TEXT NOT NULL CHECK (delivery_type IN ('TEXT','MARKDOWN_FILE','TEXT_FILE')),
+    file_name TEXT,
+    created_at INTEGER NOT NULL,
+    confirmed_at INTEGER NOT NULL,
+    CHECK (source_task_id <> target_task_id)
+);
+ALTER TABLE notification ADD COLUMN rule_id TEXT REFERENCES monitor_rule(id);
+ALTER TABLE notification ADD COLUMN event_id TEXT REFERENCES monitor_event(id);
+ALTER TABLE notification ADD COLUMN advice_id TEXT REFERENCES monitor_advice(id);
+ALTER TABLE notification ADD COLUMN handoff_id TEXT REFERENCES task_handoff(id);
+PRAGMA user_version = 3;
+
+-- 一项来源任务只维护一份经验。编辑后回到草稿，确认必须绑定本条记录与当前版本。
+CREATE TABLE agent_experience (
+    id TEXT PRIMARY KEY NOT NULL,
+    agent_id TEXT NOT NULL REFERENCES agent(id),
+    source_task_id TEXT NOT NULL UNIQUE REFERENCES task(id),
+    advice_id TEXT REFERENCES monitor_advice(id),
+    adoption TEXT NOT NULL CHECK(adoption IN ('ADOPTED','PARTIALLY_ADOPTED','NOT_ADOPTED')),
+    actual_result TEXT NOT NULL,
+    conclusion TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('DRAFT','CONFIRMED')),
+    version INTEGER NOT NULL CHECK(version>0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    CHECK ((status='CONFIRMED')=(confirmed_at IS NOT NULL))
+);
+-- 每项任务只保留当前结构化进度。目标、旧进度摘要、审批产物按原记录读取。
+CREATE TABLE task_checkpoint (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES task(id),
+    completed_steps TEXT NOT NULL,
+    pending_decisions TEXT NOT NULL,
+    next_step TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+-- 只有确认成功的预览会进入本表。保留当时授权的材料，后续不引用源会话全文。
+CREATE TABLE task_continuation (
+    id TEXT PRIMARY KEY NOT NULL,
+    source_task_id TEXT NOT NULL REFERENCES task(id),
+    target_task_id TEXT NOT NULL UNIQUE REFERENCES task(id),
+    artifact_id TEXT REFERENCES task_artifact(id),
+    content TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    confirmed_at INTEGER NOT NULL,
+    CHECK(source_task_id<>target_task_id)
+);
+PRAGMA user_version = 4;
