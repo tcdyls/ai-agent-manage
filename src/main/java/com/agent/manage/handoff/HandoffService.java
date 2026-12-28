@@ -7,6 +7,7 @@ import com.agent.manage.conversation.ConversationService;
 import com.agent.manage.notification.NotificationService;
 import com.agent.manage.task.TaskService;
 import com.agent.manage.task.TaskStore;
+import com.agent.manage.model.ModelService.Selection;
 import com.agent.manage.task.TaskStore.Task;
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
@@ -186,7 +187,8 @@ public class HandoffService {
                 return confirmed(agent, taskId, id);
             }
             long epoch = tasks.prepareDerived();
-            Task task = transactions.execute(tx -> enqueue(preview));
+            Selection selected = tasks.derivedModel(preview.targetAgentId());
+            Task task = transactions.execute(tx -> enqueue(preview, selected));
             previews.remove(taskId, preview);
             LOG.info("交接已入队 handoffId={} sourceTaskId={} targetTaskId={}", id, taskId, task.id());
             tasks.dispatchDerived(task, epoch);
@@ -208,7 +210,7 @@ public class HandoffService {
     }
 
     /** 在同一事务中复核预览、保存目标任务与授权快照，失败时不会留下空会话或通知。 */
-    private Task enqueue(Preview preview) {
+    private Task enqueue(Preview preview, Selection selected) {
         String sourceTask = preview.sourceTaskId();
         String target = preview.targetAgentId();
         requireParticipants(preview.sourceAgentId(), sourceTask, target);
@@ -221,7 +223,7 @@ public class HandoffService {
         }
         String conversation = conversations.create(target, "交接任务").id();
         Task task = store.enqueueDerived(target, conversation, preview.instruction(), preview.deliveryType(),
-            preview.fileName(), "HANDOFF", preview.handoffId());
+            preview.fileName(), "HANDOFF", preview.handoffId(), selected);
         jdbc.update("""
             INSERT INTO task_handoff(id,source_task_id,target_task_id,artifact_id,content,sha256,
                                      delivery_type,file_name,created_at,confirmed_at)

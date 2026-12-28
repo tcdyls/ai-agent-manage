@@ -40,7 +40,7 @@ public class LocalWebConfig extends OncePerRequestFilter {
             response.setHeader("Access-Control-Allow-Origin", origin);
             response.addHeader("Vary", "Origin");
             response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-            response.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Agent-Id, X-Deletion-Token, Last-Event-ID");
+            response.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Agent-Id, X-Deletion-Token, X-Skill-Review, Last-Event-ID");
             if ("OPTIONS".equals(request.getMethod())) {
                 response.setStatus(204);
                 return;

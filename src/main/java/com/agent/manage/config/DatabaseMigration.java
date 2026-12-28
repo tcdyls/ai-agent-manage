@@ -16,7 +16,7 @@ import java.util.Map;
 /** P0 使用 SQLite 默认版本 0，与空库共用版本号，必须先核对完整结构再决定是否升级。 */
 final class DatabaseMigration {
     private static final Logger LOG = LoggerFactory.getLogger(DatabaseMigration.class);
-    private static final int CURRENT_VERSION = 5;
+    private static final int CURRENT_VERSION = 7;
     private static final String CURRENT_SCHEMA = "db/schema.sql";
 
     private DatabaseMigration() {
@@ -60,8 +60,16 @@ final class DatabaseMigration {
                         checkStructure(connection, "db/schema-p3.sql");
                         execute(connection, "db/upgrade-p3-to-p4.sql");
                     }
-                    checkStructure(connection, "db/schema-p4.sql");
-                    execute(connection, "db/upgrade-p4-to-p5.sql");
+                    if (original <= 4) {
+                        checkStructure(connection, "db/schema-p4.sql");
+                        execute(connection, "db/upgrade-p4-to-p5.sql");
+                    }
+                    if (original <= 5) {
+                        checkStructure(connection, "db/schema-p5.sql");
+                        execute(connection, "db/upgrade-p5-to-p6.sql");
+                    }
+                    checkStructure(connection, "db/schema-p6.sql");
+                    execute(connection, "db/upgrade-p6-to-p7.sql");
                 }
                 checkStructure(connection, CURRENT_SCHEMA);
                 if (version(connection) != CURRENT_VERSION) {

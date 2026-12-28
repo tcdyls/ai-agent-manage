@@ -84,6 +84,22 @@ class ExperienceServiceTest {
         return tx.execute(t -> service.confirm("writer", value.sourceTaskId(), value.id(), value.version()));
     }
 
+    /** 同一角色的项目经验不能自动流入另一个项目或无项目对话。 */
+    @Test
+    void confirmedProjectExperienceStaysInItsProject() {
+        jdbc.update("""
+            INSERT INTO project(id,name,root_path,root_key,created_at,updated_at)
+            VALUES ('p1','项目一','one','one',1,1),('p2','项目二','two','two',1,1)
+            """);
+        jdbc.update("UPDATE conversation SET project_id='p1' WHERE id='chat'");
+        jdbc.update("UPDATE task SET project_id='p1' WHERE id='task'");
+        confirm(save("task", INPUT));
+        assertTrue(service.context("writer", null, "p1").contains(INPUT.conclusion()));
+        assertTrue(service.context("writer", null, "p2").isEmpty());
+        assertTrue(service.context("writer", null).isEmpty());
+        assertTrue(service.context("designer", null, "p1").isEmpty());
+    }
+
     /** 旧页面重试确认或编辑时，既要匹配版本，也要匹配当前任务上的这条记录。 */
     @Test
     void editingRevokesConfirmationAndRecreatingCannotReuseOldDecision() {

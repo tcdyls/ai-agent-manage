@@ -22,6 +22,7 @@ import org.springframework.util.StringUtils;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
@@ -72,12 +73,15 @@ public class AuthService {
     }
 
     /** 旧密文中的空串无法定位具体模型，升级后需重新验证，不将其当作任意模型的授权。 */
-    private record Session(Tokens tokens, String verifiedModel, String blocker, Set<String> verifiedModels) {
+    private record Session(Tokens tokens, String verifiedModel, String blocker, Set<String> verifiedModels,
+                           Map<String, String> modelFailures) {
         private Session {
             if (verifiedModels == null) {
                 verifiedModels = StringUtils.hasText(verifiedModel) ? Set.of(verifiedModel) : Set.of();
             }
             verifiedModels = Set.copyOf(verifiedModels);
+            // P5 凭据没有失败记录。重新登录会清空所有模型结果，普通令牌轮换保留记录。
+            modelFailures = modelFailures == null ? Map.of() : Map.copyOf(modelFailures);
         }
     }
 
@@ -89,6 +93,11 @@ public class AuthService {
 
     public boolean isVerified(String selected) {
         return selected != null && verifiedModels().contains(selected);
+    }
+
+    public String modelFailure(String selected) {
+        Session current = session;
+        return current == null ? null : current.modelFailures().get(selected);
     }
 
     /** 新安装生成一个稳定的 host ID，已登录时只在本机 Windows 用户上下文解密。 */
@@ -144,7 +153,7 @@ public class AuthService {
             throw new ApiException(403, "ACCOUNT_MISMATCH", "请使用本机已绑定的 ChatGPT 账号");
         }
         boolean replacingSession = session != null;
-        save(issued, tokens.subject(), new Session(tokens, null, null, Set.of()));
+        save(issued, tokens.subject(), new Session(tokens, null, null, Set.of(), Map.of()));
         generation++;
         if (replacingSession) {
             publisher.publishEvent(new AccountReset(false));
@@ -190,17 +199,41 @@ public class AuthService {
         }
         Set<String> verified = new HashSet<>(verifiedModels());
         verified.add(selected);
-        save(clientId, subject, new Session(session.tokens(), null, null, verified));
+        Map<String, String> failures = new HashMap<>(session.modelFailures());
+        failures.remove(selected);
+        save(clientId, subject, new Session(session.tokens(), null, null, verified, failures));
         changed();
     }
 
     /** 过时的失败回调不影响新会话；短暂的服务故障不清除登录凭据。 */
-    public synchronized void rejected(long expected, String code) {
-        if (generation != expected || session == null || !(DENIED.equals(code) || LIMIT.equals(code)
-            || EXPIRED.equals(code))) {
+    public void rejected(long expected, String code) {
+        rejected(expected, code, null);
+    }
+
+    /** 仅归因明确的单模型失败影响该模型，绝不把某一模型的拒绝升级为整个账号不可用。 */
+    public synchronized void rejected(long expected, String code, String selected) {
+        if (generation != expected || session == null || code == null) {
             return;
         }
-        save(clientId, subject, new Session(session.tokens(), null, code, Set.of()));
+        if (DENIED.equals(code) || LIMIT.equals(code) || EXPIRED.equals(code)) {
+            save(clientId, subject, new Session(session.tokens(), null, code, Set.of(), Map.of()));
+            changed();
+            return;
+        }
+        String failure = switch (code) {
+            case "MODEL_UNAVAILABLE", "MODEL_MISMATCH" -> "UNAVAILABLE";
+            case "CODEX_FAILED", "CODEX_DISCONNECTED", "CODEX_UNCERTAIN", "CODEX_START_FAILED",
+                "VERIFY_TIMEOUT", "INVALID_MODEL_RESPONSE" -> "TEMPORARILY_UNAVAILABLE";
+            default -> null;
+        };
+        if (selected == null || failure == null || session.blocker() != null) {
+            return;
+        }
+        Set<String> verified = new HashSet<>(verifiedModels());
+        verified.remove(selected);
+        Map<String, String> failures = new HashMap<>(session.modelFailures());
+        failures.put(selected, failure);
+        save(clientId, subject, new Session(session.tokens(), null, null, verified, failures));
         changed();
     }
 
@@ -241,8 +274,9 @@ public class AuthService {
         }
         try {
             Tokens tokens = oauth.refresh(clientId, session.tokens());
-            save(clientId, subject, new Session(tokens, null, null,
-                tokens.planAuthorized() ? verifiedModels() : Set.of()));
+            save(clientId, subject, new Session(tokens, null, LIMIT.equals(session.blocker()) ? LIMIT : null,
+                tokens.planAuthorized() ? verifiedModels() : Set.of(),
+                tokens.planAuthorized() ? session.modelFailures() : Map.of()));
             generation++;
             changed();
         } catch (ApiException ex) {

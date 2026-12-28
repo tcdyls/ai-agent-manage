@@ -91,7 +91,7 @@ final class TaskScheduler {
     /** 串行选取全局最早的可运行队首。模型请求和进程启动不占用此锁。 */
     private synchronized void claimReady(long current) {
         while (!expired(current) && !queue.full()) {
-            Task task = store.next();
+            Task task = store.next(queue.verifiedModels());
             if (task == null || !queue.reserve(task.agentId())) {
                 return;
             }

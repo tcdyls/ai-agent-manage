@@ -34,13 +34,40 @@ class DatabaseMigrationTest {
         fixture = new JdbcTemplate(new DriverManagerDataSource("jdbc:sqlite:" + db + "?foreign_keys=off"));
     }
 
+    @Test
+    void upgradesP6WithoutInferringPreviousSkillUsage() throws Exception {
+        new ResourceDatabasePopulator(new ClassPathResource("db/schema-p6.sql")).execute(fixture.getDataSource());
+        fixture.update("INSERT INTO conversation(id,agent_id,title,created_at) VALUES ('c','writer','P6',1)");
+        fixture.update("INSERT INTO task(id,agent_id,conversation_id,status,goal,created_at) VALUES ('t','writer','c','QUEUED','old',2)");
+        try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
+            var jdbc = new JdbcTemplate(pool);
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals("QUEUED", jdbc.queryForObject("SELECT status FROM task WHERE id='t'", String.class));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM task_skill_context", Integer.class));
+            assertTrue(jdbc.queryForList("PRAGMA foreign_key_check").isEmpty());
+        }
+    }
+
+    @Test
+    void upgradesP5WithoutEnqueuingHistoricalCommands() throws Exception {
+        new ResourceDatabasePopulator(new ClassPathResource("db/schema-p5.sql")).execute(fixture.getDataSource());
+        fixture.update("INSERT INTO conversation(id,agent_id,title,created_at) VALUES ('c','writer','P5',1)");
+        try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
+            var jdbc = new JdbcTemplate(pool);
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals("P5", jdbc.queryForObject("SELECT title FROM conversation WHERE id='c'", String.class));
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM command_execution", Integer.class));
+            assertTrue(jdbc.queryForList("PRAGMA foreign_key_check").isEmpty());
+        }
+    }
+
     /** 新建只播种一次，关闭后可再次启动，同一时间内第二个进程不能接管数据目录。 */
     @Test
     void createsDefaultsOnlyOnceAndExcludesConcurrentInstances() throws Exception {
         try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
             assertThrows(IOException.class, () -> config.databaseLock(properties));
             var jdbc = new JdbcTemplate(pool);
-            assertEquals(5, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
             assertEquals(1, jdbc.queryForObject("PRAGMA foreign_keys", Integer.class));
             assertEquals("wal", jdbc.queryForObject("PRAGMA journal_mode", String.class));
             assertEquals(List.of("writer", "designer"), jdbc.queryForList("SELECT id FROM agent ORDER BY rowid",
@@ -70,7 +97,7 @@ class DatabaseMigrationTest {
         var before = snapshot();
         try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
             var jdbc = new JdbcTemplate(pool);
-            assertEquals(5, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
             assertEquals(1, jdbc.queryForObject("PRAGMA foreign_keys", Integer.class));
             assertTrue(jdbc.queryForList("PRAGMA foreign_key_check").isEmpty());
             assertEquals(before, snapshot());
@@ -113,7 +140,7 @@ class DatabaseMigrationTest {
         try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
             var jdbc = new JdbcTemplate(pool);
             assertEquals(before, snapshot());
-            assertEquals(5, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
             assertEquals(2, jdbc.queryForObject("SELECT count(*) FROM task WHERE delivery_type='TEXT'", Integer.class));
             assertEquals(1, jdbc.queryForObject("SELECT restart_paused FROM task WHERE id='paused'", Integer.class));
             assertEquals(52, jdbc.queryForObject("SELECT reviewed_at FROM task WHERE review_result='INTERRUPTED'", Integer.class));
@@ -156,7 +183,7 @@ class DatabaseMigrationTest {
         for (int round = 0; round < 2; round++) {
             try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
                 var jdbc = new JdbcTemplate(pool);
-                assertEquals(5, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+                assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
                 assertEquals("USER", jdbc.queryForObject("SELECT source_type FROM task", String.class));
                 assertEquals(1, jdbc.queryForObject("""
                     SELECT count(*) FROM notification n JOIN approval_request r ON r.id=n.approval_id
@@ -198,13 +225,38 @@ class DatabaseMigrationTest {
         for (int i = 0; i < 2; i++) {
             try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
                 var jdbc = new JdbcTemplate(pool);
-                assertEquals(5, jdbc.queryForObject("PRAGMA user_version", Integer.class));
-                assertEquals(original, jdbc.queryForList("SELECT rowid,* FROM task"));
+                assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+                var upgraded = jdbc.queryForList("SELECT rowid,* FROM task");
+                upgraded.forEach(row -> row.keySet().retainAll(original.getFirst().keySet()));
+                assertEquals(original, upgraded);
                 assertEquals(0, jdbc.queryForObject("""
                     SELECT (SELECT COUNT(*) FROM agent_experience) + (SELECT COUNT(*) FROM task_checkpoint)
                          + (SELECT COUNT(*) FROM task_continuation)
                     """, Integer.class));
             }
+        }
+    }
+
+    /** 单独从 V4 升级，历史任务和进度可读，但不推断模型，也不授权任何项目目录。 */
+    @Test
+    void preservesV4WithoutAssigningProjectOrModel() throws Exception {
+        new ResourceDatabasePopulator(new ClassPathResource("db/schema-p4.sql")).execute(fixture.getDataSource());
+        fixture.update("INSERT INTO conversation(id,agent_id,title,created_at) VALUES ('c','writer','旧会话',1)");
+        fixture.update("""
+            INSERT INTO task(id,agent_id,conversation_id,status,goal,created_at)
+            VALUES ('t','writer','c','QUEUED','原始目标',1)
+            """);
+        fixture.update("INSERT INTO task_checkpoint VALUES ('t','已完成','待定','下一步',2)");
+        try (DatabaseLock lock = config.databaseLock(properties); var pool = config.dataSource(lock)) {
+            var jdbc = new JdbcTemplate(pool);
+            assertEquals(7, jdbc.queryForObject("PRAGMA user_version", Integer.class));
+            assertEquals("下一步", jdbc.queryForObject("""
+                SELECT x.next_step FROM task_checkpoint x JOIN task t ON t.id=x.task_id
+                JOIN conversation c ON c.id=t.conversation_id
+                WHERE c.project_id IS NULL AND t.project_id IS NULL AND t.model IS NULL
+                    AND t.reasoning_effort IS NULL AND t.goal='原始目标'
+                """, String.class));
+            assertTrue(jdbc.queryForList("PRAGMA foreign_key_check").isEmpty());
         }
     }
 

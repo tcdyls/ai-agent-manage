@@ -99,7 +99,7 @@ public class ConversationService {
     }
 
     /** 按角色核对本地会话，已删除角色的历史不可从直接路径重新访问。 */
-    private Conversation get(String agentId, String id) {
+    public Conversation get(String agentId, String id) {
         return jdbc.query(SELECT_CONVERSATION + " AND c.id = ?", CONVERSATION_MAPPER, agentId, id)
             .stream().findFirst().orElseThrow(() -> new ApiException(404, "CONVERSATION_NOT_FOUND", "会话不存在"));
     }

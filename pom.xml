@@ -15,9 +15,13 @@
         <java.version>21</java.version>
         <junit-jupiter.version>5.12.2</junit-jupiter.version>
         <maven.build.timestamp.format>yyyyMMdd-HHmmss</maven.build.timestamp.format>
-        <test.report.dir>D:/Codex测试报告/${project.artifactId}/${maven.build.timestamp}-P2审批与消息通知/surefire</test.report.dir>
+        <test.report.dir>D:/Codex测试报告/${project.artifactId}/${maven.build.timestamp}-P7后端接入/surefire</test.report.dir>
     </properties>
     <dependencies>
+        <dependency>
+            <groupId>org.yaml</groupId>
+            <artifactId>snakeyaml</artifactId>
+        </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-webmvc</artifactId>

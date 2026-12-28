@@ -17,6 +17,9 @@ import com.agent.manage.experience.ExperienceService;
 import com.agent.manage.artifact.ArtifactService;
 import com.agent.manage.memory.MemoryService;
 import com.agent.manage.task.TaskStore.Task;
+import com.agent.manage.model.ModelService;
+import com.agent.manage.project.ProjectService;
+import com.agent.manage.project.ProjectCommands;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -43,6 +46,7 @@ import static org.mockito.Mockito.*;
 class TaskServiceTest {
     private final ApprovalService approvals = mock(ApprovalService.class);
     private final NotificationService notifications = mock(NotificationService.class);
+    private final ModelService models = mock(ModelService.class);
     private final AuthService auth = mock(AuthService.class);
     private final CodexEngine engine = mock(CodexEngine.class);
     private final Map<String, Turn> active = new ConcurrentHashMap<>();
@@ -79,12 +83,17 @@ class TaskServiceTest {
         checkpoints = new TaskCheckpointService(jdbc, store, agents, mock(ArtifactService.class), new Events());
         when(experiences.context(anyString(), nullable(String.class))).thenReturn("");
         tasks = new TaskService(store, conversations, auth, engine, new Events(), queue, agents, approvals,
-            checkpoints, experiences);
+            checkpoints, experiences, models, mock(ProjectService.class), mock(ProjectCommands.class));
         tasks.bindSources(mock(AdviceService.class), mock(HandoffService.class), continuations);
+        when(models.resolve(any(), any(), any(), any())).thenReturn(
+            new ModelService.Selection("alpha", "medium", "PLATFORM", "MODEL_DEFAULT"));
+        when(auth.verifiedModels()).thenReturn(java.util.Set.of("alpha"));
+        when(auth.isVerified("alpha")).thenReturn(true);
+        when(auth.lease(anyBoolean(), any())).thenReturn(new AuthService.Lease("test-only", 1));
         when(auth.lease(anyBoolean())).thenReturn(new AuthService.Lease("test-only", 1));
-        when(engine.open(anyString(), nullable(String.class), anyString(), anyLong()))
+        when(engine.open(anyString(), nullable(String.class), anyString(), anyLong(), any(), anyBoolean()))
             .thenAnswer(call -> call.getArgument(1) == null ? "thread-" + call.getArgument(0) : call.getArgument(1));
-        when(engine.start(anyString(), anyString(), anyString(), any(), any())).thenAnswer(call -> {
+        when(engine.start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any())).thenAnswer(call -> {
             Turn turn = new Turn(call.getArgument(2), call.getArgument(3), call.getArgument(4));
             active.put(call.getArgument(0), turn);
             return "turn-" + call.getArgument(0);
@@ -157,7 +166,7 @@ class TaskServiceTest {
         awaitState(target, "CANCELLED");
         verify(advice, timeout(2000)).finish(target.id(), "CANCELLED", "ADVICE_EXPIRED", "");
         verify(experiences).context("writer", "m1");
-        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
         verifyNoInteractions(notifications);
     }
 
@@ -210,12 +219,12 @@ class TaskServiceTest {
         old.delta().accept("chapter");
         old.finish().accept("COMPLETED", null);
         awaitTurn(second);
-        verify(engine).open("writer", "thread-writer", "test-only", 1L);
+        verify(engine).open("writer", "thread-writer", "test-only", 1L, "alpha", false);
         Turn next = active.get("writer");
         assertTrue(next.input().contains("CHAPTER-3"));
         next.finish().accept("PENDING_REVIEW", "CODEX_DISCONNECTED");
         awaitState(second, "PENDING_REVIEW");
-        verify(engine, times(2)).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, times(2)).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
     }
 
     @Test
@@ -235,7 +244,7 @@ class TaskServiceTest {
 
     @Test
     void onlyValidSuccessfulProbeEnablesTasks() {
-        when(engine.start(eq("verify"), anyString(), anyString(), any(), any())).thenAnswer(call -> {
+        when(engine.start(eq("verify"), anyString(), anyString(), any(), any(), any(), any(), any())).thenAnswer(call -> {
             String input = call.getArgument(2);
             Consumer<String> delta = call.getArgument(3);
             BiConsumer<String, String> finish = call.getArgument(4);
@@ -244,17 +253,17 @@ class TaskServiceTest {
             return "v1";
         });
         tasks.verify();
-        verify(auth).verified(1);
+        verify(auth).verified(1, "alpha");
         verify(engine).close("verify");
     }
 
     @Test
     void earlyQuotaFailureDoesNotEnableModel() {
         doThrow(new ApiException(502, "USAGE_LIMIT", "quota")).when(engine)
-            .open("verify", null, "test-only", 1L);
+            .open("verify", null, "test-only", 1L, "alpha", false);
         assertEquals(429, assertThrows(ApiException.class, tasks::verify).status());
-        verify(auth).rejected(1, "USAGE_LIMIT");
-        verify(auth, never()).verified(anyLong());
+        verify(auth).rejected(1, "USAGE_LIMIT", "alpha");
+        verify(auth, never()).verified(anyLong(), any());
     }
 
     /** 甚至第一段输出在 start 返回前到达时，SSE 也必须先通知任务已可操作。 */
@@ -262,14 +271,14 @@ class TaskServiceTest {
     void emitsStartedBeforeEarlyDelta() {
         Events events = mock(Events.class);
         tasks = new TaskService(store, conversations, auth, engine, events, queue, agents, approvals,
-            checkpoints, experiences);
+            checkpoints, experiences, models, mock(ProjectService.class), mock(ProjectCommands.class));
         doAnswer(call -> {
             Consumer<String> delta = call.getArgument(3);
             BiConsumer<String, String> finish = call.getArgument(4);
             delta.accept("快速响应");
             finish.accept("COMPLETED", null);
             return "fast";
-        }).when(engine).start(anyString(), anyString(), anyString(), any(), any());
+        }).when(engine).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
         Task task = tasks.submit("writer", writer, "立即返回", null, null);
         awaitState(task, "COMPLETED");
         verify(events, timeout(2000)).send(eq("task.completed"), any());
@@ -316,7 +325,7 @@ class TaskServiceTest {
         awaitTurn(fifth);
         complete(fourth);
         complete(fifth);
-        verify(engine, times(7)).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, times(7)).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
     }
 
     /** 先恢复后面的任务仍须等队首，核对与恢复都不能重复执行。 */
@@ -346,46 +355,87 @@ class TaskServiceTest {
         awaitTurn(next);
         complete(next);
         assertEquals(6, conversations.messages("writer", writer, 20, 0).size());
-        verify(engine, times(2)).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, times(2)).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
+    }
+
+    /** 已提交的模型不会随默认值变化。队首模型失效时同角色不能插队，其他角色可以工作。 */
+    @Test
+    void keepsSelectedModelAndSkipsOnlyUnavailableHeads() {
+        var alpha = new ModelService.Selection("alpha", "medium", "AGENT", "MODEL_DEFAULT");
+        var beta = new ModelService.Selection("beta", "high", "TASK", "TASK");
+        Task head = store.enqueueDerived("writer", writer, "第一条", "TEXT", null, "USER", null, beta);
+        Task tail = store.enqueueDerived("writer", writer, "第二条", "TEXT", null, "USER", null, alpha);
+        Task independent = store.enqueueDerived("designer", designer, "独立", "TEXT", null, "USER", null, alpha);
+        assertEquals(independent, store.next(java.util.Set.of("alpha")));
+        assertEquals(head, store.next(java.util.Set.of("beta", "alpha")));
+        assertEquals("MODEL_UNAVAILABLE", queue.reason("writer", false, 1, null, "beta"));
+        tasks.recover();
+        when(models.resolve(any(), any(), any(), any())).thenReturn(alpha);
+        tasks.resume("writer", head.id());
+        assertEquals("beta", store.get("writer", head.id()).model());
+        assertEquals("high", store.get("writer", head.id()).reasoningEffort());
+        assertTrue(store.get("writer", tail.id()).restartPaused());
+        verifyNoInteractions(engine);
+    }
+
+    /** 高档切到不支持强度的模型时重开空闲进程，复用会话标识并省略本轮档位。 */
+    @Test
+    void switchesToAnEffortlessModelWithoutInheritingThePreviousTurn() {
+        when(auth.verifiedModels()).thenReturn(java.util.Set.of("alpha", "plain"));
+        when(models.resolve(any(), any(), any(), any())).thenReturn(
+            new ModelService.Selection("alpha", "high", "TASK", "TASK"),
+            new ModelService.Selection("plain", null, "TASK", null));
+        Task first = tasks.submit("writer", writer, "深入分析", null, null);
+        awaitTurn(first);
+        complete(first);
+        Task next = tasks.submit("writer", writer, "普通问答", null, null);
+        awaitTurn(next);
+        var order = inOrder(engine);
+        order.verify(engine).closeIdle("writer");
+        order.verify(engine).open("writer", "thread-writer", "test-only", 1L, "plain", false);
+        order.verify(engine).start(eq("writer"), eq("thread-writer"), anyString(), any(), any(),
+            eq("plain"), isNull(), isNull());
+        complete(next);
     }
 
     /** 模型拒绝会话后若恰逢退出，旧交接不能在清空队列后被归还。 */
     @Test
     void logoutWhileReportingAuthFailureDoesNotRequeueHandoff() {
-        when(engine.open("designer", null, "test-only", 1L))
+        when(engine.open("designer", null, "test-only", 1L, "alpha", false))
             .thenThrow(new ApiException(401, "AUTH_EXPIRED", "授权失效"));
         doAnswer(call -> {
             tasks.reset(new AccountReset(true));
             return null;
-        }).when(auth).rejected(1L, "AUTH_EXPIRED");
-        var target = store.enqueueDerived("designer", designer, "交接", "TEXT", null, "HANDOFF", "h2");
+        }).when(auth).rejected(1L, "AUTH_EXPIRED", "alpha");
+        var target = store.enqueueDerived("designer", designer, "交接", "TEXT", null, "HANDOFF", "h2",
+            tasks.derivedModel("designer"));
         tasks.dispatchDerived(target, tasks.prepareDerived());
         awaitState(target, "CANCELLED");
         assertEquals("AUTH_CHANGED", store.get("designer", target.id()).errorCode());
-        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
     }
 
     /** 打开会话时被拒绝，尚未发送用户输入。成功验证后只执行一次。 */
     @Test
     void retainsUnsentTaskUntilQuotaVerification() {
-        when(engine.open("writer", null, "test-only", 1L))
+        when(engine.open("writer", null, "test-only", 1L, "alpha", false))
             .thenThrow(new ApiException(429, "USAGE_LIMIT", "用量不足")).thenReturn("thread-writer");
         AtomicReference<String> state = new AtomicReference<>("READY");
         when(auth.status()).thenAnswer(call -> Map.of("status", state.get()));
         doAnswer(call -> {
             state.set("USAGE_LIMIT");
             return null;
-        }).when(auth).rejected(1L, "USAGE_LIMIT");
+        }).when(auth).rejected(1L, "USAGE_LIMIT", "alpha");
         Task waiting = tasks.submit("writer", writer, "limit", null, null);
         awaitState(waiting, "QUEUED");
-        verify(auth).rejected(1L, "USAGE_LIMIT");
+        verify(auth).rejected(1L, "USAGE_LIMIT", "alpha");
         assertNull(store.get("writer", waiting.id()).startedAt());
         assertEquals("USAGE_LIMIT", queue.reason("writer", false, 1, null));
-        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any());
+        verify(engine, never()).start(anyString(), anyString(), anyString(), any(), any(), any(), any(), any());
         doAnswer(call -> {
             state.set("READY");
             return null;
-        }).when(auth).verified(1L);
+        }).when(auth).verified(1L, "alpha");
         doAnswer(call -> {
             String input = call.getArgument(2);
             Consumer<String> delta = call.getArgument(3);
@@ -393,11 +443,11 @@ class TaskServiceTest {
             delta.accept(input);
             finish.accept("COMPLETED", null);
             return "verified";
-        }).when(engine).start(eq("verify"), anyString(), anyString(), any(), any());
+        }).when(engine).start(eq("verify"), anyString(), anyString(), any(), any(), any(), any(), any());
         tasks.verify();
         awaitTurn(waiting);
         complete(waiting);
-        verify(engine).start(eq("writer"), anyString(), anyString(), any(), any());
+        verify(engine).start(eq("writer"), anyString(), anyString(), any(), any(), any(), any(), any());
     }
 
     /** 等待用户决定时释放模型名额，同一角色后续任务须继续排队。 */

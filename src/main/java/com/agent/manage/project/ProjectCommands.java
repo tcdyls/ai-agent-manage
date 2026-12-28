@@ -9,6 +9,7 @@ import com.sun.jna.platform.win32.Win32Exception;
 import com.sun.jna.platform.win32.WinReg;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -19,6 +20,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.regex.Pattern;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -38,21 +43,38 @@ public class ProjectCommands {
     private static final int TIMEOUT_SECONDS = 10;
     private final ProjectService projects;
     private final Path dataDir;
+    private final GitRunner git;
+    private MavenRunner maven;
+
+    @Autowired
+    public void bindMaven(MavenRunner maven) {
+        this.maven = maven;
+    }
 
     public ProjectCommands(ProjectService projects, PlatformProperties properties) {
         this.projects = projects;
         this.dataDir = properties.dataDir().toAbsolutePath().normalize();
+        this.git = new GitRunner(projects, dataDir);
     }
 
     /** 工作目录是已安装程序自身的目录，防止从不受信任的项目加载同名程序或 DLL。 */
     public record Spec(String projectId, String projectRoot, String cwd, List<String> command,
-                       String executable, String sha256, String indexSha256) {
+                       String executable, String sha256, String indexSha256, GitRunner.Scope git) {
+        public Spec(String projectId, String projectRoot, String cwd, List<String> command,
+                    String executable, String sha256, String indexSha256) {
+            this(projectId, projectRoot, cwd, command, executable, sha256, indexSha256, null);
+        }
+
         public Spec {
             command = List.copyOf(command);
         }
     }
 
-    public record Result(int exitCode, boolean timedOut, String output, long durationMs, boolean truncated) {
+    public record Result(int exitCode, boolean timedOut, String output, long durationMs, boolean truncated,
+                         String artifactDirectory) {
+        public Result(int exitCode, boolean timedOut, String output, long durationMs, boolean truncated) {
+            this(exitCode, timedOut, output, durationMs, truncated, null);
+        }
     }
 
     private record Snapshot(Spec spec, byte[] index) {
@@ -60,12 +82,63 @@ public class ProjectCommands {
 
     /** 预览不启动进程，不写项目文件。程序路径只从运行时和系统安装信息解析。 */
     public Spec preview(String projectId, List<String> command) {
+        return preview(projectId, command, null);
+    }
+
+    public Spec preview(String projectId, List<String> command, String agent) {
+        if (command == null || command.size() < 2 || command.size() > 32 ||
+            command.stream().anyMatch(s -> s == null || s.isBlank() || s.length() > 1024 || s.chars().anyMatch(Character::isISOControl))) {
+            throw new ApiException(400, "COMMAND_NOT_ALLOWED", "命令参数无效");
+        }
+        if ("mvn".equals(command.getFirst()) && maven != null) {
+            return maven.preview(projectId, command);
+        }
+        if ("git".equals(command.getFirst()) && !GIT.equals(command) && !TRACKED.equals(command)) {
+            GitRunner.validate(command);
+            return git.preview(snapshot(projectId, GIT).spec(), command, agent);
+        }
         return snapshot(projectId, command).spec();
+    }
+
+    public Map<String, Object> capabilities(String projectId) {
+        Path root = Path.of(projects.require(projectId).rootPath());
+        boolean installed;
+        try {
+            snapshot(projectId, GIT);
+            installed = true;
+        } catch (ApiException unavailable) {
+            installed = false;
+        }
+        return Map.of("git", installed && Files.isDirectory(root.resolve(".git"), NOFOLLOW_LINKS),
+            "maven", maven != null && maven.available(), "mavenOnline", false,
+            "approvalRequired", true, "maxFiles", 20, "maxChangeBytes", 1048576);
+    }
+
+    private static final Pattern SECRET = Pattern.compile("(?i)(?:password|passwd|token|authorization|secret|api[_-]?key)"
+        + "[\"']?\\s*[:=].*|(?:bearer\\s+|sk-|ghp_|github_pat_)\\S+|[\\w.+-]{1,128}@[\\w.-]+"
+        + "|https?://[^\\s/]*:[^\\s/]*@\\S*|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\\z)");
+
+    static String redact(String text) {
+        return SECRET.matcher(text).replaceAll("[已脱敏]");
+    }
+
+    /** 只把有限的脱敏尾部交回模型。完整日志由有权限的角色按游标读取。 */
+    public static String safeSummary(String text) {
+        return safeSummary(text, 32768);
+    }
+
+    public static String safeSummary(String text, int limit) {
+        byte[] bytes = redact(text).getBytes(StandardCharsets.UTF_8);
+        int start = Math.max(0, bytes.length - limit);
+        while (start < bytes.length && (bytes[start] & 0xc0) == 0x80) {
+            start++;
+        }
+        return new String(bytes, start, bytes.length - start, StandardCharsets.UTF_8);
     }
 
     private Snapshot snapshot(String projectId, List<String> command) {
         if (!JAVA.equals(command) && !GIT.equals(command) && !TRACKED.equals(command)) {
-            throw new ApiException(400, "COMMAND_NOT_ALLOWED", "仅支持 java --version、git --version、git ls-files --cached");
+            throw new ApiException(400, "COMMAND_NOT_ALLOWED", "命令或参数不在允许范围内");
         }
         Path root = Path.of(projects.require(projectId).rootPath());
         try {
@@ -74,7 +147,7 @@ public class ProjectCommands {
                 throw new ApiException(409, "COMMAND_UNAVAILABLE", "无法使用项目内或未安装的程序");
             }
             String sha256 = ArtifactService.digest(readBounded(executable, 32 * 1024 * 1024));
-            byte[] index = TRACKED.equals(command) ? index(root) : null;
+            byte[] index = TRACKED.equals(command) ? index(projectId) : null;
             return new Snapshot(new Spec(projectId, root.toString(), executable.getParent().toString(), command,
                 executable.toString(), sha256, index == null ? null : ArtifactService.digest(index)), index);
         } catch (IOException | SecurityException | Win32Exception ex) {
@@ -95,15 +168,9 @@ public class ProjectCommands {
         return Path.of(home, "mingw64", "bin", "git.exe");
     }
 
-    /** 仅支持普通仓库。工作树重定向、目录链接和过大的索引都不跟随。 */
-    private static byte[] index(Path root) throws IOException {
-        Path git = root.resolve(".git");
-        Path path = git.resolve("index");
-        if (!Files.isDirectory(git, NOFOLLOW_LINKS) || !git.toRealPath().equals(git)
-            || !path.toRealPath().equals(path)) {
-            throw new ApiException(409, "COMMAND_UNAVAILABLE", "仅支持项目内的普通 Git 索引");
-        }
-        byte[] bytes = readBounded(path, 8 * 1024 * 1024);
+    /** 项目层复核索引的真实路径和文件身份，限制条目数量，防止小文件声明过大的索引。 */
+    private byte[] index(String projectId) {
+        byte[] bytes = projects.gitIndex(projectId);
         ByteBuffer header = ByteBuffer.wrap(bytes);
         if (bytes.length < 32 || header.getInt() != 0x44495243
             || Integer.toUnsignedLong(header.getInt(8)) > 100000) {
@@ -126,6 +193,22 @@ public class ProjectCommands {
     }
 
     /** 由审批中心领取一次性执行权后调用。复核完整参数、项目身份、程序和索引摘要。 */
+    public Result run(String projectId, Spec approved, Consumer<String> output, BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) {
+            throw new ApiException(409, "COMMAND_CANCELLED", "命令已取消");
+        }
+        if ("mvn".equals(approved.command().getFirst())) {
+            return maven.run(projectId, approved, output, cancelled);
+        }
+        if (approved.git() != null) {
+            if (!approved.equals(preview(projectId, approved.command(), approved.git().agentId()))) {
+                throw new ApiException(409, "COMMAND_CHANGED", "仓库或执行范围已变更，请重新审批");
+            }
+            return git.run(approved, cancelled);
+        }
+        return run(projectId, approved);
+    }
+
     public Result run(String projectId, Spec approved) {
         Snapshot live = snapshot(projectId, approved.command());
         if (!live.spec().equals(approved)) {

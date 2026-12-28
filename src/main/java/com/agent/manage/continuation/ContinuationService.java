@@ -11,6 +11,7 @@ import com.agent.manage.task.TaskCheckpointService;
 import com.agent.manage.task.TaskCheckpointService.Checkpoint;
 import com.agent.manage.task.TaskService;
 import com.agent.manage.task.TaskStore;
+import com.agent.manage.model.ModelService.Selection;
 import com.agent.manage.task.TaskStore.Task;
 import com.fasterxml.jackson.annotation.JsonAnySetter;
 import jakarta.validation.constraints.NotBlank;
@@ -209,7 +210,8 @@ public class ContinuationService {
                 return confirmed(agent, taskId, id);
             }
             long epoch = tasks.prepareDerived();
-            Task target = transactions.execute(tx -> enqueue(draft));
+            Selection selected = tasks.derivedModel(agent);
+            Task target = transactions.execute(tx -> enqueue(draft, selected));
             drafts.remove(taskId, draft);
             LOG.info("续接任务已入队 continuationId={} sourceTaskId={} targetTaskId={}", id, taskId, target.id());
             try {
@@ -224,7 +226,7 @@ public class ContinuationService {
     }
 
     /** 在同一数据库事务内复核源状态与完整进度，再写入新会话、任务和一次性材料。 */
-    private Task enqueue(Draft draft) {
+    private Task enqueue(Draft draft, Selection selected) {
         Preview preview = draft.preview();
         String agent = preview.agentId();
         String sourceId = preview.sourceTaskId();
@@ -237,7 +239,7 @@ public class ContinuationService {
         }
         String conversation = conversations.create(agent, "续接任务").id();
         Task target = store.enqueueDerived(agent, conversation, preview.instruction(), preview.deliveryType(),
-            preview.fileName(), "USER", preview.continuationId());
+            preview.fileName(), "USER", preview.continuationId(), selected);
         jdbc.update("""
             INSERT INTO task_continuation(id,source_task_id,target_task_id,artifact_id,content,sha256,
                                           created_at,confirmed_at) VALUES (?,?,?,?,?,?,?,?)

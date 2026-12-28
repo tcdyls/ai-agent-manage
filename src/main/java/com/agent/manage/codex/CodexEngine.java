@@ -3,6 +3,8 @@ package com.agent.manage.codex;
 import com.agent.manage.common.ApiException;
 import com.agent.manage.common.SafeLog;
 import com.agent.manage.config.PlatformProperties;
+import com.agent.manage.skill.NativeSkillPolicy;
+import com.agent.manage.skill.SkillFiles;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -10,9 +12,9 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -36,7 +38,7 @@ public class CodexEngine {
     }
 
     /** 每次提交前检查凭据代次。仅在角色空闲时替换进程，避免中途打断其他角色。 */
-    public String open(String agentId, String threadId, String token, long generation) {
+    public String open(String agentId, String threadId, String token, long generation, String model, boolean project) {
         if (agentId == null || !ROLE_ID.matcher(agentId).matches()) {
             throw new ApiException(400, "INVALID_AGENT", "未知角色");
         }
@@ -57,12 +59,58 @@ public class CodexEngine {
             return launch(id, token, generation);
         });
         try {
-            return client.open(threadId, properties.model());
+            return client.open(threadId, model, project, !"verify".equals(agentId));
         } catch (RuntimeException e) {
             if (clients.remove(agentId, client)) {
                 client.close();
             }
             throw e;
+        }
+    }
+
+    /** 读取目录不创建验证线程，不挤占或关闭已有角色。 */
+    public synchronized com.fasterxml.jackson.databind.JsonNode models(String token, long generation) {
+        try (var client = launch("catalog", token, generation)) {
+            return client.models();
+        }
+    }
+
+    /** 每次匹配只收到本次目标和有效目录元数据。临时线程与正式会话、项目工具和历史完全分离。 */
+    public String match(String agentId, String token, long generation, String model, String effort, String input) {
+        if (agentId == null || !ROLE_ID.matcher(agentId).matches() || "verify".equals(agentId)) {
+            throw new ApiException(400, "INVALID_AGENT", "未知角色");
+        }
+        String key = agentId + "/matcher";
+        Path parent = properties.dataDir().toAbsolutePath().normalize().resolve("agents").resolve(agentId);
+        try (var temp = NativeSkillPolicy.temporary(parent);
+             CodexClient client = launch(key, token, generation, temp.path())) {
+            if (clients.putIfAbsent(key, client) != null) {
+                throw new ApiException(409, "AGENT_BUSY", "角色正在匹配技能");
+            }
+            try {
+                // 目录同步和进程启动期间可能发生退出或换号，旧租约不得再发送候选及目标。
+                if (client(agentId).generation() != generation) {
+                    throw new ApiException(409, "AUTH_CHANGED", "授权已变化，请重新提交");
+                }
+                String thread = client.open(null, model, false);
+                var finished = new CompletableFuture<String>();
+                var output = new StringBuilder();
+                client.start(thread, input, part -> {
+                    if (output.length() + part.length() > 2048) {
+                        finished.complete("SKILL_MATCH_FAILED");
+                    } else {
+                        output.append(part);
+                    }
+                }, (status, code) -> finished.complete("COMPLETED".equals(status) ? null
+                    : code == null ? "SKILL_MATCH_FAILED" : code), model, effort, null);
+                String failure = finished.completeOnTimeout("SKILL_MATCH_FAILED", 120, TimeUnit.SECONDS).join();
+                if (failure != null) {
+                    throw new ApiException(502, failure, "技能匹配失败，未发送正式任务");
+                }
+                return output.toString();
+            } finally {
+                clients.remove(key, client);
+            }
         }
     }
 
@@ -80,9 +128,14 @@ public class CodexEngine {
     /** 建立隔离的工作区。进程本身只获得短期访问令牌，不能继承主程序的 API Key。 */
     private CodexClient launch(String agentId, String token, long generation) {
         Path root = properties.dataDir().toAbsolutePath().normalize().resolve("agents").resolve(agentId);
+        return launch(agentId, token, generation, root);
+    }
+
+    private CodexClient launch(String agentId, String token, long generation, Path root) {
         try {
             Path home = privateDirectory(root.resolve("codex-home"));
             Path workspace = privateDirectory(root.resolve("workspace"));
+            NativeSkillPolicy.checked(home, () -> {});
             ProcessBuilder builder = processBuilder(properties.codexPath(), home, workspace, token);
             return new CodexClient(agentId, generation, home, workspace, builder.start());
         } catch (IOException e) {
@@ -93,10 +146,7 @@ public class CodexEngine {
 
     /** 阻止本机已有目录链接将会话或工作目录指向其他角色。 */
     private static Path privateDirectory(Path path) throws IOException {
-        Files.createDirectories(path);
-        if (!path.toRealPath().equals(path)) {
-            throw new IOException("角色目录使用了路径重定向");
-        }
+        SkillFiles.directories(path);
         return path;
     }
 
@@ -114,6 +164,9 @@ public class CodexEngine {
                 + "tool_search=false,apps=false,plugins=false,multi_agent=false,multi_agent_v2=false,"
                 + "image_generation=false,memories=false,memory_tool=false,hooks=false,shell_snapshot=false}",
             "-c", "web_search='disabled'",
+            "-c", "skills.include_instructions=false",
+            "-c", "skills.bundled.enabled=false",
+            "-c", "orchestrator.skills.enabled=false",
             "-c", "agents.enabled=false",
             "-c", "mcp_servers={}",
             "-c", "memories={generate_memories=false,use_memories=false}",
@@ -141,8 +194,9 @@ public class CodexEngine {
 
     /** 开始文本轮次，后续片段和结束事件按同一轮次的顺序异步投递。 */
     public String start(String agentId, String threadId, String input, Consumer<String> delta,
-                        BiConsumer<String, String> finished) {
-        return client(agentId).start(threadId, input, delta, finished);
+                        BiConsumer<String, String> finished, String model, String effort,
+                        TurnTools tools) {
+        return client(agentId).start(threadId, input, delta, finished, model, effort, tools);
     }
 
     /** 在指定的活动轮次中追加输入。 */

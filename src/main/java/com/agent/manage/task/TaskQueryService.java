@@ -40,7 +40,8 @@ public class TaskQueryService {
         SELECT t.id AS task_id, t.agent_id, a.name AS agent_name, t.conversation_id, c.title AS conversation_title,
                substr(t.goal,1,120) AS goal, t.status, t.progress, t.restart_paused, q.position, t.error_code,
                t.created_at, t.started_at, t.finished_at, t.model_finished_at, t.delivery_type, t.file_name, b.blocked_by,
-               t.source_type, t.source_id
+               t.source_type, t.source_id, t.project_id, t.project_name, t.model, t.reasoning_effort,
+               t.model_source, t.reasoning_effort_source
         """ + FROM + CONVERSATION + " LEFT JOIN queued q ON q.id = t.id LEFT JOIN blocked b ON b.agent_id = t.agent_id ";
     private static final String STATS_SQL = """
         SELECT count(*) AS total,
@@ -82,7 +83,8 @@ public class TaskQueryService {
                        String goal, String status, String progress, String queueReason, Integer agentQueuePosition,
                        String errorCode, Long createdAt, Long queuedAt, Long startedAt, Long finishedAt,
                        Long durationMs, Long waitingDurationMs, String deliveryType, String fileName, Long modelFinishedAt,
-                       String sourceType, String sourceId) {
+                       String sourceType, String sourceId, String projectId, String projectName, String model,
+                       String reasoningEffort, String modelSource, String reasoningEffortSource) {
     }
 
     public record Statistics(long total, long queued, long running, long interrupting, long completed, long failed,
@@ -116,7 +118,7 @@ public class TaskQueryService {
         long now = System.currentTimeMillis();
         List<Item> items = snapshot.rows().stream().map(row -> {
             String reason = row.position() == null ? null
-                : queue.reason(row.agentId(), row.restartPaused(), row.position(), row.blockedBy());
+                : queue.reason(row.agentId(), row.restartPaused(), row.position(), row.blockedBy(), row.model());
             // 排队期间被取消的任务没有开始时间，等待时长截止到取消时刻。
             Long waitEnd = row.startedAt() == null ? row.finishedAt() : row.startedAt();
             return new Item(row.taskId(), row.agentId(), row.agentName(), row.conversationId(), row.conversationTitle(),
@@ -124,7 +126,8 @@ public class TaskQueryService {
                 row.createdAt(), row.startedAt(), row.finishedAt(), duration(row.startedAt(),
                     row.modelFinishedAt() == null ? row.finishedAt() : row.modelFinishedAt(), now),
                 duration(row.createdAt(), waitEnd, now), row.deliveryType(), row.fileName(), row.modelFinishedAt(),
-                row.sourceType(), row.sourceId());
+                row.sourceType(), row.sourceId(), row.projectId(), row.projectName(), row.model(),
+                row.reasoningEffort(), row.modelSource(), row.reasoningEffortSource());
         }).toList();
         return new Page(items, page, pageSize, snapshot.total());
     }
@@ -135,7 +138,8 @@ public class TaskQueryService {
     private record Row(String taskId, String agentId, String agentName, String conversationId, String conversationTitle,
                        String goal, String status, String progress, boolean restartPaused, Integer position,
                        String errorCode, Long createdAt, Long startedAt, Long finishedAt, Long modelFinishedAt,
-                       String deliveryType, String fileName, String blockedBy, String sourceType, String sourceId) {
+                       String deliveryType, String fileName, String blockedBy, String sourceType, String sourceId, String projectId, String projectName, String model,
+                       String reasoningEffort, String modelSource, String reasoningEffortSource) {
     }
 
     /** 一次聚合得到所有状态数，无匹配时各状态计数均为 0。 */

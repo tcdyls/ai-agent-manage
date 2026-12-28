@@ -49,6 +49,8 @@ final class CodexRpc implements AutoCloseable {
                     JsonNode message = JSON.readTree(line);
                     if (!message.has("id")) {
                         events.accept(message);
+                    } else if ("item/tool/call".equals(message.path("method").asText())) {
+                        events.accept(message);
                     } else if (message.has("method")) {
                         deny(message);
                     } else {
@@ -70,6 +72,16 @@ final class CodexRpc implements AutoCloseable {
                 events.accept(JSON.nullNode());
             }
         });
+    }
+
+    /** 仅回复来源进程的动态工具调用，原生命令、权限和文件审批仍一律拒绝。 */
+    void toolResult(JsonNode id, boolean success, String text) {
+        try {
+            send(Map.of("id", id, "result", Map.of("success", success,
+                "contentItems", java.util.List.of(Map.of("type", "inputText", "text", text)))));
+        } catch (IOException e) {
+            throw disconnected("item/tool/call", e);
+        }
     }
 
     /** 仅文本模式从不批准工具调用，同号审批请求只能回复到其来源进程。 */
@@ -152,6 +164,11 @@ final class CodexRpc implements AutoCloseable {
         if (details.contains("subscription_sharing_user_not_eligible")
             || details.contains("chatpass_v2_scope_not_authorized")) {
             return "PLAN_DENIED";
+        }
+        // 仅明确的模型拒绝会影响单个模型，临时故障和通用的 403 不能据此推断套餐权限。
+        if (details.contains("model_not_found") || details.contains("model_not_available")
+            || details.contains("model_not_supported") || details.contains("model_access_denied")) {
+            return "MODEL_UNAVAILABLE";
         }
         return "CODEX_FAILED";
     }

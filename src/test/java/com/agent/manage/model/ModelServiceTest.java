@@ -6,6 +6,7 @@ import com.agent.manage.common.ApiException;
 import com.agent.manage.config.PlatformProperties;
 import com.agent.manage.model.ModelService.Input;
 import com.agent.manage.model.ModelService.Selection;
+import com.agent.manage.task.TaskService;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zaxxer.hikari.HikariConfig;
@@ -19,6 +20,11 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -73,16 +79,22 @@ class ModelServiceTest {
     }
 
     @Test
-    void listsOnlyVisibleFieldsAndChecksVerificationWithoutReloadingCatalog() {
+    void listsHiddenModelsAndChecksVerificationWithoutReloadingCatalog() {
         ModelController controller = new ModelController(models);
         JsonNode list = json.valueToTree(controller.list());
-        assertEquals(2, list.size());
+        assertEquals(3, list.size());
+        assertTrue(list.get(2).path("hidden").asBoolean());
+        assertEquals("UNVERIFIED", list.get(2).path("availability").asText());
+        assertTrue(list.get(0).path("supportsReasoningEffort").asBoolean());
         assertTrue(list.get(0).path("isDefault").asBoolean());
         assertFalse(list.get(0).has("internal"));
         assertFalse(list.get(0).path("verified").asBoolean(true));
         assertEquals("image", list.get(0).path("inputModalities").get(1).asText());
         when(auth.isVerified("a")).thenReturn(true);
+        when(auth.modelFailure("b")).thenReturn("UNAVAILABLE");
         assertTrue(controller.list().getFirst().verified());
+        assertEquals("AVAILABLE", controller.list().getFirst().availability());
+        assertEquals("UNAVAILABLE", controller.list().get(1).availability());
         assertFalse(controller.list().getLast().verified());
         verify(engine).models("first", 1);
         controller.refresh();
@@ -121,9 +133,117 @@ class ModelServiceTest {
             () -> models.update("writer", null, new Input("b", "high"))).code());
         assertEquals(before, models.get("writer", null));
         assertEquals("MODEL_NOT_FOUND", assertThrows(ApiException.class,
-            () -> models.resolve(null, null, "hidden", null)).code());
+            () -> models.resolve(null, null, "unknown", null)).code());
+        assertEquals("hidden", models.resolve(null, null, "hidden", null).model());
         assertThrows(ApiException.class, () -> models.resolve("writer", "one", "unknown", "high"));
         assertThrows(ApiException.class, () -> models.resolve("writer", "one", null, ""));
+    }
+
+    @Test
+    void handlesAbsentDefaultNoEffortAndUnsupportedTextIndependently() throws Exception {
+        catalog = json.readTree("""
+            [{"model":"base","isDefault":true,"defaultReasoningEffort":"high"},
+             {"model":"no-default","supportedReasoningEfforts":[{"reasoningEffort":"medium"}]},
+             {"model":"plain","hidden":true,"supportedReasoningEfforts":[],"inputModalities":["text"]},
+             {"model":"audio","inputModalities":["audio"]}]
+            """);
+        List<ModelService.Entry> entries = models.models(false);
+        assertEquals(4, entries.size());
+        assertTrue(entries.get(1).details().supportsReasoningEffort());
+        assertFalse(entries.get(2).details().supportsReasoningEffort());
+        assertEquals("UNSUPPORTED_INPUT", entries.get(3).availability());
+        assertEquals("UNSUPPORTED_INPUT", assertThrows(ApiException.class,
+            () -> models.update(null, null, new Input("audio", null))).code());
+        assertEquals("high", models.resolve(null, null, null, null).reasoningEffort());
+        assertNull(models.resolve(null, null, "no-default", null).reasoningEffort());
+        assertEquals("medium", models.resolve(null, null, "no-default", "medium").reasoningEffort());
+        models.update("writer", "one", new Input("base", "high"));
+        Selection plain = models.resolve("writer", "one", "plain", null);
+        assertNull(plain.reasoningEffort());
+        assertNull(plain.reasoningEffortSource());
+        assertEquals("UNSUPPORTED_REASONING_EFFORT", assertThrows(ApiException.class,
+            () -> models.resolve("writer", "one", "plain", "high")).code());
+    }
+
+    /** 只使用模拟推理服务。重复提交、失败后的后续项和事件轮询都不会隐式重复推理。 */
+    @Test
+    void verifiesExactlyTheSelectedModelsAndKeepsGoingAfterASingleRejection() throws Exception {
+        TaskService tasks = mock(TaskService.class);
+        var batch = new ModelVerificationService(jdbc, tx, models, auth, tasks);
+        CountDownLatch release = new CountDownLatch(1);
+        when(tasks.verify("a", null)).thenAnswer(call -> {
+            release.await(5, TimeUnit.SECONDS);
+            throw new ApiException(502, "MODEL_UNAVAILABLE", "模型不可用");
+        });
+        var job = batch.submit(List.of("a", "hidden"));
+        try {
+            assertEquals("QUEUED", job.status());
+            assertEquals(2, job.total());
+            assertEquals("VERIFICATION_BUSY", assertThrows(ApiException.class,
+                () -> batch.submit(List.of("b"))).code());
+        } finally {
+            release.countDown();
+        }
+        var result = await(batch, job.id());
+        assertEquals("COMPLETED", result.status());
+        assertEquals(2, result.completed());
+        assertEquals("UNAVAILABLE", result.items().getFirst().status());
+        assertEquals("AVAILABLE", result.items().getLast().status());
+        assertEquals(result, batch.detail(job.id()));
+        verify(tasks).verify("a", null);
+        verify(tasks).verify("hidden", null);
+        verifyNoMoreInteractions(tasks);
+    }
+
+    @Test
+    void rejectsInvalidBatchesBeforeInferenceAndStopsOnQuota() throws Exception {
+        TaskService tasks = mock(TaskService.class);
+        var batch = new ModelVerificationService(jdbc, tx, models, auth, tasks);
+        assertThrows(ApiException.class, () -> batch.submit(List.of("a", "a")));
+        assertThrows(ApiException.class, () -> batch.submit(List.of("a", "unknown")));
+        assertThrows(ApiException.class, () -> batch.detail("missing"));
+        when(auth.status()).thenReturn(Map.of("status", "USAGE_LIMIT"));
+        assertEquals("USAGE_LIMIT", assertThrows(ApiException.class, () -> batch.submit(List.of("a"))).code());
+        verifyNoInteractions(tasks);
+        when(auth.status()).thenReturn(Map.of("status", "UNVERIFIED"));
+        when(tasks.verify("b", null)).thenThrow(new ApiException(429, "USAGE_LIMIT", "额度不足"));
+        var stopped = await(batch, batch.submit(List.of("a", "b", "hidden")).id());
+        assertEquals("STOPPED", stopped.status());
+        assertEquals("USAGE_LIMIT", stopped.errorCode());
+        assertEquals("AVAILABLE", stopped.items().getFirst().status());
+        assertEquals("SKIPPED", stopped.items().getLast().status());
+        verify(tasks, never()).verify("hidden", null);
+    }
+
+    @Test
+    void recordsAnInterruptedJobOnRestartWithoutCallingAnyModel() {
+        TaskService tasks = mock(TaskService.class);
+        var batch = new ModelVerificationService(jdbc, tx, models, auth, tasks);
+        jdbc.update("INSERT INTO model_verification_job(id,status,created_at) VALUES ('old','RUNNING',1)");
+        jdbc.update("""
+            INSERT INTO model_verification_item(job_id,position,model,status,finished_at)
+            VALUES ('old',1,'a','AVAILABLE',2),('old',2,'b','RUNNING',NULL),('old',3,'hidden','PENDING',NULL)
+            """);
+        batch.recover();
+        batch.recover();
+        var job = batch.detail("old");
+        assertEquals("INTERRUPTED", job.status());
+        assertEquals("AVAILABLE", job.items().getFirst().status());
+        assertEquals("INTERRUPTED", job.items().get(1).status());
+        assertEquals("SKIPPED", job.items().getLast().status());
+        verifyNoInteractions(tasks, engine);
+    }
+
+    private ModelVerificationService.Job await(ModelVerificationService batch, String id) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+        do {
+            var job = batch.detail(id);
+            if (job.finishedAt() != null) {
+                return job;
+            }
+            Thread.sleep(20);
+        } while (System.nanoTime() < deadline);
+        throw new AssertionError("模拟验证作业未结束");
     }
 
     @Test

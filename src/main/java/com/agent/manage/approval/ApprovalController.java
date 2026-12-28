@@ -40,6 +40,14 @@ public class ApprovalController {
         }
     }
 
+    public record Approval(@NotNull @Positive @JsonDeserialize(using = ApprovalVersionDeserializer.class) Integer version,
+                           Object autoContinue) {
+        @JsonAnySetter
+        public void rejectExtraField(String field, Object value) {
+            throw new IllegalArgumentException("只允许提交版本和是否继续");
+        }
+    }
+
     @GetMapping
     public Page list(@ModelAttribute Filter filter, @RequestParam(defaultValue = "1") int page,
                      @RequestParam(defaultValue = "20") int pageSize) {
@@ -58,14 +66,19 @@ public class ApprovalController {
 
     @PostMapping("/{id}/approve")
     public Detail approve(@RequestHeader("X-Agent-Id") String agent, @PathVariable String id,
-                          @Valid @RequestBody Decision input) {
-        return approvals.approve(agent, id, input.version());
+                          @RequestHeader(value = "X-Skill-Review", required = false) String review,
+                          @Valid @RequestBody Approval input) {
+        if (input.autoContinue() != null && !(input.autoContinue() instanceof Boolean)) {
+            throw new com.agent.manage.common.ApiException(400, "BAD_REQUEST", "autoContinue 仅接受布尔值");
+        }
+        return approvals.approve(agent, id, input.version(), (Boolean) input.autoContinue(), "1".equals(review));
     }
 
     @PostMapping("/{id}/reject")
     public Detail reject(@RequestHeader("X-Agent-Id") String agent, @PathVariable String id,
+                         @RequestHeader(value = "X-Skill-Review", required = false) String review,
                          @Valid @RequestBody Decision input) {
-        return approvals.reject(agent, id, input.version());
+        return approvals.reject(agent, id, input.version(), "1".equals(review));
     }
 
     @PutMapping("/{id}/scope")

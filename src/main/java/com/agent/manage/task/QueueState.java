@@ -35,6 +35,10 @@ public class QueueState {
         unavailable = value;
     }
 
+    Set<String> verifiedModels() {
+        return auth.verifiedModels();
+    }
+
     String blocker() {
         return switch (String.valueOf(auth.status().get("status"))) {
             case "READY" -> unavailable ? "MODEL_UNAVAILABLE" : null;
@@ -46,6 +50,10 @@ public class QueueState {
 
     /** 仅对 QUEUED 计算。暂停优先于授权和资源限制，已占用角色的后续请求不能插队。 */
     public String reason(String agentId, boolean paused, int position, String blockedBy) {
+        return reason(agentId, paused, position, blockedBy, null);
+    }
+
+    public String reason(String agentId, boolean paused, int position, String blockedBy, String model) {
         if (paused) {
             return "RESTART_PAUSED";
         }
@@ -55,6 +63,9 @@ public class QueueState {
         String blocked = blocker();
         if (blocked != null) {
             return blocked;
+        }
+        if (model != null && !auth.isVerified(model)) {
+            return "MODEL_UNAVAILABLE";
         }
         synchronized (this) {
             if (position > 1 || occupied.contains(agentId)) {

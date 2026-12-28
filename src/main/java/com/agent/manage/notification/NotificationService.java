@@ -49,7 +49,7 @@ public class NotificationService {
         TASK_FAILED("任务执行失败", "请先检查失败原因与已保存的进度。"),
         TASK_INTERRUPTED("任务已中断", "请在任务详情中查看已保存的回复。"),
         TASK_CANCELLED("任务已取消", "可在任务详情中查看取消原因。"),
-        APPROVAL_REQUIRED("有操作待确认", "请先核对文件名称、内容与保存范围。"),
+        APPROVAL_REQUIRED("有操作待确认", "请核对待执行操作、影响范围和验证方式。"),
         REVIEW_REQUIRED("执行结果待核对", "请检查已有结果，避免重复操作。"),
         AUTH_REQUIRED("需要重新授权", "请重新登录 ChatGPT 并验证模型。"),
         USAGE_LIMIT("套餐用量受限", "请检查套餐用量，额度恢复后重新验证模型。"),
@@ -136,6 +136,23 @@ public class NotificationService {
         if (inserted == 1) {
             created(get(id));
         }
+    }
+
+    /** 重启后批量登记本次待核对通知，沿用任务去重键，提交后才投递。 */
+    @Transactional
+    public void reviews(String approvalIds) {
+        Type type = Type.REVIEW_REQUIRED;
+        jdbc.query("""
+            INSERT INTO notification(id,event_key,type,agent_id,conversation_id,task_id,approval_id,
+                                     title,content,created_at,desktop_status)
+            SELECT lower(hex(randomblob(16))),'review:' || t.id,?,t.agent_id,t.conversation_id,t.id,r.id,?,?,?,?
+            FROM approval_request r JOIN task t ON t.id=r.task_id JOIN agent a ON a.id=t.agent_id
+            WHERE r.id IN (SELECT value FROM json_each(?)) AND a.deleted_at IS NULL AND t.status='PENDING_REVIEW'
+            ON CONFLICT(event_key) DO NOTHING
+            RETURNING id,type,agent_id,conversation_id,task_id,approval_id,artifact_id,title,content,created_at,
+                      read_at IS NOT NULL AS read,read_at,desktop_status,rule_id,event_id,advice_id,handoff_id
+            """, MAPPER, type.name(), type.title, type.content, System.currentTimeMillis(), desktopStatus(type),
+            approvalIds).forEach(this::created);
     }
 
     /** 先保存本地告警。策略处理失败或不可用不影响已经提交的监控事件。 */

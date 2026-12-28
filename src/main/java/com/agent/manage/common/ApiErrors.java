@@ -25,8 +25,11 @@ public class ApiErrors {
     }
 
     @ExceptionHandler(ApiException.class)
-    ResponseEntity<Failure> expected(ApiException error) {
-        return ResponseEntity.status(error.status()).body(new Failure(error.code(), error.getMessage()));
+    ResponseEntity<?> expected(ApiException error) {
+        var body = new java.util.LinkedHashMap<>(error.details());
+        body.put("code", error.code());
+        body.put("message", error.getMessage());
+        return ResponseEntity.status(error.status()).body(body);
     }
 
     @ExceptionHandler(Exception.class)

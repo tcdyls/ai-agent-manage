@@ -64,6 +64,23 @@ class AgentServiceTest {
         assertEquals(first.id(), conversations.create(first.id(), "新稿").agentId());
     }
 
+    /** 未核对的项目操作需要能回到原角色和会话，确认其实际影响。 */
+    @Test
+    void keepsTheProjectReviewEntryAccessible() {
+        jdbc.update("INSERT INTO project(id,name,root_path,root_key,created_at,updated_at) VALUES ('p','项目','a','a',1,1)");
+        String chat = conversations.create("writer", "项目会话", "p").id();
+        jdbc.update("""
+            INSERT INTO task(id,agent_id,conversation_id,status,goal,created_at,project_id)
+            VALUES ('t','writer',?,'PENDING_REVIEW','核对',1,'p')
+            """, chat);
+        var preview = agents.preview("writer");
+        assertEquals(List.of("t"), preview.activeTaskIds());
+        assertEquals("ACTIVE_TASKS", assertThrows(ApiException.class,
+            () -> agents.delete("writer", preview.deletionToken())).code());
+        assertThrows(ApiException.class, () -> conversations.archive("writer", chat, true));
+        assertThrows(ApiException.class, () -> agents.setEnabled("writer", false));
+    }
+
     /** 已删除角色不可再查询，已保存的业务记录仍在。 */
     @Test
     void hidesAllResourcesWithoutErasingRecordsOnDelete() {

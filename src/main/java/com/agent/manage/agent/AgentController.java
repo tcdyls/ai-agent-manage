@@ -2,6 +2,8 @@ package com.agent.manage.agent;
 
 import com.agent.manage.codex.CodexEngine;
 import com.agent.manage.common.Events;
+import com.agent.manage.skill.SkillCleanup;
+import com.agent.manage.skill.SkillService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
@@ -28,8 +30,13 @@ public class AgentController {
     private final AgentService agents;
     private final Events events;
     private final CodexEngine engine;
+    private final SkillCleanup cleanup;
+    private final SkillService catalog;
 
-    public AgentController(AgentService agents, Events events, CodexEngine engine) {
+    public AgentController(AgentService agents, Events events, CodexEngine engine, SkillCleanup cleanup,
+                           SkillService catalog) {
+        this.cleanup = cleanup;
+        this.catalog = catalog;
         this.agents = agents;
         this.events = events;
         this.engine = engine;
@@ -88,13 +95,18 @@ public class AgentController {
         return agents.preview(agentId);
     }
 
-    /** 仅逻辑删除，确认标识放在请求头，避免进入 URL。 */
+    /** 角色逻辑删除后清理专属托管目录。即使清理失败，也必须让客户端刷新并关闭角色进程。 */
     @DeleteMapping("/{agentId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable String agentId, @RequestHeader("X-Deletion-Token") String token) {
-        agents.delete(agentId, token);
+    public void delete(@PathVariable String agentId, @RequestHeader("X-Deletion-Token") String token,
+                       @RequestHeader(value="X-Skill-Review", required=false) String review) {
+        String cleanupId;
+        synchronized (catalog) {
+            cleanupId = agents.delete(agentId, token, "1".equals(review), cleanup);
+        }
         events.send("agent.deleted", Map.of("agentId", agentId));
         events.send("notification.count.changed", Map.of("refresh", true));
         engine.closeIdle(agentId);
+        cleanup.complete(cleanupId, agentId);
     }
 }

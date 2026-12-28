@@ -2,6 +2,8 @@ package com.agent.manage.agent;
 
 import com.agent.manage.common.ApiException;
 import com.agent.manage.monitor.MonitorRuleService;
+import com.agent.manage.skill.SkillCleanup;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -164,10 +166,15 @@ public class AgentService {
         }
     }
 
+    /** 项目解绑前必须保留人工核对入口，防止删除角色后项目被待核对任务永久占用。 */
     private List<String> activeTaskIds(String agentId, String conversationId) {
         return jdbc.queryForList("""
             SELECT id FROM task WHERE agent_id = ? AND (? IS NULL OR conversation_id = ?)
-            AND status IN ('QUEUED', 'RUNNING', 'INTERRUPTING', 'WAITING_APPROVAL', 'SAVING') ORDER BY created_at, rowid
+            AND (status IN ('QUEUED', 'RUNNING', 'INTERRUPTING', 'WAITING_APPROVAL', 'SAVING')
+                OR (status='PENDING_REVIEW' AND (project_id IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM task_step s WHERE s.task_id=task.id
+                    AND s.kind IN ('SKILL_CHANGE','SKILL_SCRIPT') AND s.status='PENDING_REVIEW'))))
+            ORDER BY created_at, rowid
             """, String.class, agentId, conversationId, conversationId);
     }
 
@@ -180,7 +187,9 @@ public class AgentService {
     public record DeletionPreview(String agentId, String name, long conversationCount, long messageCount,
                                   long memoryCount, long taskCount, long monitorRuleCount, long experienceCount,
                                   long checkpointCount, long continuationCount, int activeTaskCount, List<String> activeTaskIds,
-                                  String directory, String impact, String deletionToken, long expiresAt) {
+                                  String directory, String impact, String deletionToken, long expiresAt,
+                                  int privateSkillCount, long linkedSkillCount, int publicPreferenceCount,
+                                  List<SkillCleanup.Entry> privateSkills, @JsonIgnore SkillCleanup.Owner cleanupScope) {
         @Override
         public String toString() {
             return "DeletionPreview[agentId=" + agentId + ", expiresAt=" + expiresAt + "]";
@@ -201,6 +210,9 @@ public class AgentService {
     /** 包含归档会话及其消息，只统计同一个角色的记录，避免多表展开后重复计数。 */
     private DeletionPreview scope(Agent agent, String token, long expiresAt) {
         List<String> active = activeTaskIds(agent.id(), null);
+        var skills = SkillCleanup.owner(jdbc, agent.id());
+        String impact = DELETION_IMPACT + (skills.needsReview()
+            ? "另将删除专属技能版本、角色技能使用记录、脚本日志和产出及公共偏好，保留外部原件和已发布的独立副本。" : "");
         return jdbc.queryForObject("""
             SELECT (SELECT COUNT(*) FROM conversation WHERE agent_id = ?) AS conversations,
                    (SELECT COUNT(*) FROM message m JOIN conversation c ON c.id = m.conversation_id
@@ -216,15 +228,27 @@ public class AgentService {
             """, (row, index) -> new DeletionPreview(agent.id(), agent.name(), row.getLong("conversations"),
                 row.getLong("messages"), row.getLong("memories"), row.getLong("tasks"), row.getLong("rules"),
                 row.getLong("experiences"), row.getLong("checkpoints"), row.getLong("continuations"), active.size(),
-                List.copyOf(active), "agents/" + agent.id(), DELETION_IMPACT, token, expiresAt),
+                List.copyOf(active), "agents/" + agent.id(), impact, token, expiresAt, skills.privateSkills().size(),
+                skills.privateSkills().stream().filter(s -> "LINKED".equals(s.source())).count(),
+                skills.preferences().size(), skills.privateSkills(), skills),
             agent.id(), agent.id(), agent.id(), agent.id(), agent.id(), agent.id(), agent.id(), agent.id());
     }
 
     /** 匹配角色并原子消费单次确认。确认后有任务入队或范围变化时，拒绝执行并要求重新预览。 */
     @Transactional
     public void delete(String agentId, String token) {
+        delete(agentId, token, false, null);
+    }
+
+    /** 角色隐藏与受管内容的清理清单必须原子提交。实际删除在外层释放数据库连接后执行。 */
+    @Transactional
+    public String delete(String agentId, String token, boolean reviewed, SkillCleanup cleanup) {
         Agent agent = get(agentId);
         DeletionPreview preview = previews.get(agentId);
+        if (preview != null && preview.deletionToken().equals(token) && preview.cleanupScope().needsReview()
+            && (!reviewed || cleanup == null)) {
+            throw new ApiException(403, "SKILL_ACTION_DENIED", "请先核对本角色专属技能与相关清理范围");
+        }
         if (preview == null || !preview.deletionToken().equals(token) || !previews.remove(agentId, preview)
             || preview.expiresAt() <= clock.millis()) {
             throw new ApiException(409, "DELETION_PREVIEW_INVALID", "确认标识无效或已过期，请重新预览");
@@ -238,6 +262,7 @@ public class AgentService {
         jdbc.update("""
             UPDATE agent SET enabled = 0, deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL
             """, now, now, agentId);
-        LOG.info("角色已逻辑删除，保留记录和文件 agentId={}", agentId);
+        LOG.info("角色已逻辑删除 agentId={}", agentId);
+        return cleanup == null ? null : cleanup.stage(agentId, null, preview.impact());
     }
 }

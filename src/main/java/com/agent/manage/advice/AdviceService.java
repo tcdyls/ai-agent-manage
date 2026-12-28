@@ -7,6 +7,7 @@ import com.agent.manage.conversation.ConversationService;
 import com.agent.manage.notification.NotificationService;
 import com.agent.manage.task.TaskService;
 import com.agent.manage.task.TaskStore;
+import com.agent.manage.model.ModelService.Selection;
 import com.agent.manage.task.TaskStore.Task;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import org.slf4j.Logger;
@@ -182,7 +183,8 @@ public class AdviceService implements SmartInitializingSingleton {
         try {
             TaskService service = tasks.getObject();
             long epoch = service.prepareDerived();
-            Task task = transactions.execute(tx -> enqueue(advice));
+            Selection selected = service.derivedModel(advice.agentId());
+            Task task = transactions.execute(tx -> enqueue(advice, selected));
             if (task != null) {
                 service.dispatchDerived(task, epoch);
             }
@@ -196,7 +198,7 @@ public class AdviceService implements SmartInitializingSingleton {
     }
 
     /** 本次申请已被取消或过期时不生成会话，授权失败也不留下空任务。 */
-    private Task enqueue(Advice advice) {
+    private Task enqueue(Advice advice, Selection selected) {
         if (!pending(advice)) {
             return null;
         }
@@ -207,7 +209,7 @@ public class AdviceService implements SmartInitializingSingleton {
         String agent = advice.agentId();
         String conversation = conversations.create(agent, "监控策略建议").id();
         Task task = store.getObject().enqueueDerived(agent, conversation, "请根据监控材料返回 JSON 策略建议，不执行操作。",
-            "TEXT", null, "MONITOR", advice.id());
+            "TEXT", null, "MONITOR", advice.id(), selected);
         if (jdbc.update("""
             UPDATE monitor_advice SET task_id=? WHERE id=? AND status='PENDING' AND task_id IS NULL
             """, task.id(), advice.id()) != 1) {
@@ -241,6 +243,21 @@ public class AdviceService implements SmartInitializingSingleton {
     private boolean active(Advice advice) {
         Trigger current = trigger(advice.eventId());
         return current != null && current.active() && advice.agentId().equals(current.agentId());
+    }
+
+    /** 只把用户批准的监控目标交给匹配器。读数、事件和上下文均不能触发点名。 */
+    @Transactional(readOnly = true)
+    public String matchingGoal(Task task) {
+        Advice advice = byTask(task.id());
+        if (advice == null || !advice.agentId().equals(task.agentId())
+            || !"PENDING".equals(advice.status()) || !active(advice)) {
+            return null;
+        }
+        return jdbc.queryForList("""
+            SELECT r.name||' '||r.target||' '||r.metric||' '||r.goal
+            FROM monitor_event e JOIN monitor_rule r ON e.rule_id=r.id AND e.rule_version=r.version
+            WHERE e.id=? AND r.agent_id=? AND r.deleted_at IS NULL
+            """, String.class, advice.eventId(), task.agentId()).stream().findFirst().orElse(null);
     }
 
     /** 隔离分析会话，仅将本次分析所需的规则、最新读数和关键事件送入模型。 */

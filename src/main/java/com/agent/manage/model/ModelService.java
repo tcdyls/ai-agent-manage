@@ -46,17 +46,22 @@ public class ModelService {
 
     public record Model(String id, String model, String displayName, String description,
                         @JsonProperty("isDefault") boolean isDefault, List<Effort> supportedReasoningEfforts,
-                        String defaultReasoningEffort, List<String> inputModalities) {
+                        String defaultReasoningEffort, List<String> inputModalities,
+                        boolean hidden, boolean supportsReasoningEffort) {
+        /** 旧版目录可能省略输入类型，仅在明确排除文本时阻止平台的纯文本请求。 */
+        boolean acceptsText() {
+            return inputModalities.isEmpty() || inputModalities.contains("text");
+        }
     }
 
-    public record Entry(@JsonUnwrapped Model details, boolean verified) {
+    public record Entry(@JsonUnwrapped Model details, boolean verified, String availability) {
     }
 
     private record Catalog(long generation, List<Model> models) {
     }
 
     /** PUT 为全量替换，空值表示该字段由上层提供。 */
-    public record Input(@Size(max = 200) String model, @Size(max = 40) String reasoningEffort) {
+    public record Input(@Size(max = 128) String model, @Size(max = 32) String reasoningEffort) {
     }
 
     /** 入队后使用该次解析的值和来源，后续调整默认设置不改变已提交的任务。 */
@@ -82,7 +87,12 @@ public class ModelService {
     public List<Entry> models(boolean refresh) {
         Catalog catalog = catalog(refresh);
         List<Entry> entries = catalog.models().stream()
-            .map(model -> new Entry(model, auth.isVerified(model.model()))).toList();
+            .map(model -> {
+                boolean verified = auth.isVerified(model.model());
+                String availability = model.acceptsText() ? (verified ? "AVAILABLE" : auth.modelFailure(model.model()))
+                    : "UNSUPPORTED_INPUT";
+                return new Entry(model, verified, availability == null ? "UNVERIFIED" : availability);
+            }).toList();
         checkGeneration(catalog);
         return entries;
     }
@@ -121,13 +131,13 @@ public class ModelService {
         }
     }
 
-    /** 只暴露公开条目及前端选择所需字段，不透传提供方的原始响应。 */
+    /** hidden 只影响原生选择器的展示。模型标识、文本能力、强度和本账号验证结果分别处理。 */
     private static List<Model> parse(JsonNode data) {
         List<Model> models = new ArrayList<>();
         for (JsonNode item : data) {
             String model = item.path("model").asText("");
             String defaultEffort = item.path("defaultReasoningEffort").asText("");
-            if (item.path("hidden").asBoolean() || model.isBlank() || defaultEffort.isBlank()) {
+            if (model.isBlank()) {
                 continue;
             }
             List<Effort> efforts = new ArrayList<>();
@@ -141,9 +151,12 @@ public class ModelService {
             for (JsonNode modality : item.path("inputModalities")) {
                 modalities.add(modality.asText());
             }
+            // 部分客户端只声明默认值，显式空的选项数组则表示不开放强度控制。
+            boolean supportsEffort = !efforts.isEmpty() || (!item.has("supportedReasoningEfforts") && !defaultEffort.isBlank());
             models.add(new Model(item.path("id").asText(model), model, item.path("displayName").asText(model),
                 item.path("description").asText(""), item.path("isDefault").asBoolean(), List.copyOf(efforts),
-                defaultEffort, List.copyOf(modalities)));
+                supportsEffort && !defaultEffort.isBlank() ? defaultEffort : null, List.copyOf(modalities),
+                item.path("hidden").asBoolean(), supportsEffort));
         }
         if (models.isEmpty()) {
             throw new ApiException(502, "MODEL_CATALOG_EMPTY", "未获取到可选择的模型，请刷新目录");
@@ -243,10 +256,14 @@ public class ModelService {
             .override("TASK", task);
         Model model = catalog.models().stream().filter(item -> item.model().equals(selected.model()))
             .findFirst().orElseThrow(() -> new ApiException(400, "MODEL_NOT_FOUND", "请从当前模型目录选择模型"));
-        if (selected.reasoningEffort() == null) {
-            return new Selection(model.model(), model.defaultReasoningEffort(), selected.modelSource(), "MODEL_DEFAULT");
+        if (!model.acceptsText()) {
+            throw new ApiException(400, "UNSUPPORTED_INPUT", "该模型未声明文本输入能力，不能用于当前任务");
         }
-        if (!model.defaultReasoningEffort().equals(selected.reasoningEffort())
+        if (selected.reasoningEffort() == null) {
+            return new Selection(model.model(), model.defaultReasoningEffort(), selected.modelSource(),
+                model.defaultReasoningEffort() == null ? null : "MODEL_DEFAULT");
+        }
+        if (!selected.reasoningEffort().equals(model.defaultReasoningEffort())
             && model.supportedReasoningEfforts().stream()
                 .noneMatch(option -> option.reasoningEffort().equals(selected.reasoningEffort()))) {
             throw new ApiException(400, "UNSUPPORTED_REASONING_EFFORT", "该模型不支持所选推理强度，请重新选择");

@@ -1,6 +1,7 @@
 package com.agent.manage.task;
 
 import com.agent.manage.task.TaskStore.Task;
+import com.agent.manage.skill.SkillResolver;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import jakarta.validation.constraints.Pattern;
 import jakarta.validation.Valid;
@@ -29,7 +30,8 @@ public class TaskController {
 
     public record Submission(@NotBlank @Size(max = 32000) String input,
                              @Pattern(regexp = "TEXT|MARKDOWN_FILE|TEXT_FILE") String deliveryType,
-                             @Size(max = 120) String fileName) {
+                             @Size(max = 120) String fileName, @Size(max = 128) String model,
+                             @Size(max = 32) String reasoningEffort, @Valid SkillResolver.Selection skills) {
     }
 
     public record Input(@NotBlank @Size(max = 32000) String input) {
@@ -43,10 +45,19 @@ public class TaskController {
         return tasks.verify();
     }
 
+    public record Verify(@NotBlank @Size(max = 128) String model, @Size(max = 32) String reasoningEffort) {
+    }
+
+    @PostMapping("/models/verify")
+    public Map<String, Object> verifyModel(@Valid @RequestBody Verify request) {
+        return tasks.verify(request.model(), request.reasoningEffort());
+    }
+
     @PostMapping("/conversations/{id}/tasks")
     public Task submit(@RequestHeader("X-Agent-Id") String agent, @PathVariable String id,
                        @Valid @RequestBody Submission input) {
-        return tasks.submit(agent, id, input.input(), input.deliveryType(), input.fileName());
+        return tasks.submit(agent, id, input.input(), input.deliveryType(), input.fileName(),
+            input.model(), input.reasoningEffort(), input.skills());
     }
 
     public record Review(@NotNull @Pattern(regexp = "COMPLETED|INTERRUPTED") String result) {
@@ -73,7 +84,7 @@ public class TaskController {
         TaskStore.Snapshot detail = store.detail(agent, id);
         Task task = detail.task();
         Integer position = detail.position();
-        String reason = position == null ? null : queue.reason(agent, task.restartPaused(), position, detail.blockedBy());
+        String reason = position == null ? null : queue.reason(agent, task.restartPaused(), position, detail.blockedBy(), task.model());
         long now = System.currentTimeMillis();
         Long waitEnd = task.startedAt() == null ? task.finishedAt() : task.startedAt();
         return new Detail(task, reason, position, task.createdAt(),

@@ -149,6 +149,50 @@ class AuthServiceTest {
         assertTrue(auth.beginLogin(17860).get("authorizationUrl").toString().contains("prompt=consent"));
     }
 
+    /** 模型验证记录按账号加密持久化，旧授权的迟到回调不能向新会话写入验证结果。 */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void keepsIndependentModelChecksAcrossRestart() {
+        login();
+        long generation = auth.generation();
+        auth.verified(generation, "alpha");
+        assertEquals("UNVERIFIED", assertThrows(ApiException.class, () -> auth.lease(false, "beta")).code());
+        auth.verified(generation, "beta");
+        auth = restart("");
+        assertEquals(java.util.Set.of("alpha", "beta"), auth.verifiedModels());
+        assertTrue(auth.isVerified("alpha"));
+        assertEquals("mock-access", auth.lease(false, "beta").token());
+        long previous = auth.generation();
+        login();
+        assertTrue(auth.verifiedModels().isEmpty());
+        assertEquals("AUTH_CHANGED", assertThrows(ApiException.class, () -> auth.verified(previous, "alpha")).code());
+    }
+
+    /** 明确拒绝和短暂故障按模型独立保存，不使其他模型或已登录账号一起失效。 */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void tracksIndividualModelFailuresUntilSuccessOrNewLogin() {
+        login();
+        auth.verified(auth.generation(), "alpha");
+        auth.verified(auth.generation(), "beta");
+        auth.rejected(auth.generation(), "MODEL_UNAVAILABLE", "alpha");
+        auth.rejected(auth.generation(), "VERIFY_TIMEOUT", "gamma");
+        auth = restart("");
+        assertEquals("READY", auth.status().get("status"));
+        assertEquals("UNAVAILABLE", auth.modelFailure("alpha"));
+        assertEquals("TEMPORARILY_UNAVAILABLE", auth.modelFailure("gamma"));
+        assertThrows(ApiException.class, () -> auth.lease(false, "alpha"));
+        assertEquals("mock-access", auth.lease(false, "beta").token());
+        auth.verified(auth.generation(), "alpha");
+        assertNull(auth.modelFailure("alpha"));
+        assertTrue(auth.isVerified("alpha"));
+        long oldGeneration = auth.generation();
+        login();
+        auth.rejected(oldGeneration, "MODEL_UNAVAILABLE", "beta");
+        assertNull(auth.modelFailure("beta"));
+        assertNull(auth.modelFailure("gamma"));
+    }
+
     /** 模型验证需成功回复，换模型或额度不足后须显式验证。退出后保留绑定的客户端。 */
     @Test
     @EnabledOnOs(OS.WINDOWS)

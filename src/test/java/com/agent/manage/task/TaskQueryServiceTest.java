@@ -82,8 +82,8 @@ class TaskQueryServiceTest {
         task("other", "c", "QUEUED", "独立队列", 15);
         task("second", "a", "QUEUED", "队尾", 15);
         jdbc.update("UPDATE task SET restart_paused = 1 WHERE id = 'first'");
-        when(queue.reason("writer", false, 2, null)).thenReturn("AGENT_BUSY");
-        when(queue.reason("writer", true, 1, null)).thenReturn("RESTART_PAUSED");
+        when(queue.reason("writer", false, 2, null, null)).thenReturn("AGENT_BUSY");
+        when(queue.reason("writer", true, 1, null, null)).thenReturn("RESTART_PAUSED");
         List<Item> items = queries.list(ALL, 1, 3).items();
         assertEquals(List.of("second", "other", "first"), items.stream().map(Item::taskId).toList());
         assertEquals(List.of(2, 1, 1), items.stream().map(Item::agentQueuePosition).toList());
@@ -103,7 +103,7 @@ class TaskQueryServiceTest {
         task("waiting", "b", "QUEUED", "同角色另一会话", 20);
         task("save", "c", "SAVING", "保存文件", 30);
         jdbc.update("UPDATE task SET started_at=12, model_finished_at=16, delivery_type='TEXT_FILE' WHERE id='pending'");
-        when(queue.reason("writer", false, 1, "WAITING_APPROVAL")).thenReturn("WAITING_APPROVAL");
+        when(queue.reason("writer", false, 1, "WAITING_APPROVAL", null)).thenReturn("WAITING_APPROVAL");
         var items = queries.list(ALL, 1, 10).items();
         assertEquals("WAITING_APPROVAL", items.get(1).queueReason());
         assertEquals(4L, items.getLast().durationMs());

@@ -1,16 +1,18 @@
-# P4 后端接口
+# P5 后端接口
 
 本机默认地址为 `http://127.0.0.1:17860`。建议先订阅 [SSE](#events)，再查授权状态、选择角色和会话，最后提交任务。角色管理、手工记忆和本地历史可以离线使用。验证模型和发起推理会使用本人的 ChatGPT 套餐额度。
 
-P4 兼容原有纯文本调用。本机文件交付流程为 [提交任务](#提交任务) → [审批中心](#approvals) → [查看与下载产物](#artifacts)。用户可在[消息中心](#notifications)查询待审批、结束与异常提醒。P3 新增[监控规则与采样](#monitor-rules)、[事件](#monitor-events)、[策略建议](#monitor-advices)和[角色交接](#handoffs)。P4 新增[角色经验](#experiences)、[结构化进度](#checkpoints)和[同角色续接](#continuations)。共 80 个接口，以下示例按独立场景编写，修改范围、批准和拒绝不能依次对同一版申请执行。
+P5 兼容原有纯文本调用。本机文件交付流程为 [提交任务](#提交任务) → [审批中心](#approvals) → [查看与下载产物](#artifacts)。用户可在[消息中心](#notifications)查询待审批、结束与异常提醒。P3 新增[监控规则与采样](#monitor-rules)、[事件](#monitor-events)、[策略建议](#monitor-advices)和[角色交接](#handoffs)。P4 新增[角色经验](#experiences)、[结构化进度](#checkpoints)和[同角色续接](#continuations)。
+
+P5 增加[本机项目](#projects)、[模型与推理强度](#models)和[项目操作审批](#project-approvals)，共 95 个接口。以下示例按独立场景编写，修改范围、批准和拒绝不能依次对同一版申请执行。确认连接的后端已部署 P5 后再调用新增接口。
 
 ## 请求约定
 
 - 以下为**全字段契约示例**。实际调用记录另存于测试报告。每个 `curl` 块可单独复制。示例中的资源 ID 需要替换为本机创建时返回的 ID。授权回调含脱敏占位值，真实流程由浏览器完成。没有要求客户端填写 OpenAI API Key 的接口。
-- `agentId` 为 `writer`、`designer` 或平台创建角色时返回的 UUID。所有 `/api/conversations/{id}`、`/api/tasks/{id}`、`/api/approvals/{id}`、`/api/artifacts/{id}`、`/api/monitor-rules/{id}`、`/api/monitor-events/{id}`、`/api/monitor-advices/{id}`、`/api/handoffs/{id}` 及其子路径都必须带 `X-Agent-Id`，值与资源所属角色一致。列表和统计中的 `/statistics` 是固定路径，不是资源 ID。新建监控规则也要带角色头。任务、审批、消息、监控规则、事件、建议和交接的全局列表可跨角色查询。角色头仅核对资源归属，P4 只适用于可信的单用户本机环境，不应对公网开放。
+- `agentId` 为 `writer`、`designer` 或平台创建角色时返回的 UUID。所有 `/api/conversations/{id}`、`/api/tasks/{id}`、`/api/approvals/{id}`、`/api/artifacts/{id}`、`/api/monitor-rules/{id}`、`/api/monitor-events/{id}`、`/api/monitor-advices/{id}`、`/api/handoffs/{id}` 及其子路径都必须带 `X-Agent-Id`，值与资源所属角色一致。列表和统计中的 `/statistics` 是固定路径，不是资源 ID。新建监控规则也要带角色头。任务、审批、消息、监控规则、事件、建议和交接的全局列表可跨角色查询。角色头仅核对资源归属，P5 只适用于可信的单用户本机环境，不应对公网开放。
 - 浏览器默认同源。前端单独部署时，用 `platform.allowed-origin` 指定前端的完整来源，含协议、主机和端口。浏览器自动发送 `Origin`，无需在下面的直接请求中手填。
 - 有请求体的接口均使用 UTF-8 JSON。除明确标注可选或有默认值的参数外，示例中的业务字段均必填。无请求体时省略请求体。字符串长度上限按 Java UTF-16 代码单元计算。要求非空白的字段不能全是空白字符。
-- 除回调、删除、文件下载和 SSE 外，成功均返回 HTTP 200 和 JSON。任务、审批、通知、监控规则、事件、建议、交接、经验和续接列表返回分页对象，其余列表返回数组。无记录时数组为 `[]`。时间字段均为 Unix 毫秒数。资源 ID 为字符串。底层线程和轮次 ID 只读，不由客户端指定。
+- 除回调、删除、文件下载和 SSE 外，成功均返回 HTTP 200 和 JSON。任务、审批、通知、监控规则、事件、建议、交接、经验和续接列表返回分页对象，项目目录返回 `items` 和 `truncated`，其余列表返回数组。无记录时数组为 `[]`。时间字段均为 Unix 毫秒数。资源 ID 为字符串。底层线程和轮次 ID 只读，不由客户端指定。
 
 ## 1. 账号授权
 
@@ -24,14 +26,14 @@ curl --request GET 'http://127.0.0.1:17860/api/auth/status'
 {"status":"NOT_LOGGED_IN","loggedIn":false,"planAuthorized":false,"modelVerified":false}
 ```
 
-`loggedIn` 表示身份登录状态，`planAuthorized` 表示套餐授权状态，`modelVerified` 表示当前模型已经完成实际验证。三个字段都是布尔值。
+`loggedIn` 表示身份登录状态，`planAuthorized` 表示套餐授权状态，`modelVerified` 表示当前授权下已有模型通过验证且账号处于 `READY`。三个字段都是布尔值。提交任务前还要核对[模型列表](#models)中目标模型的 `verified`，不能将账号就绪视作所有模型均可用。
 
 | status | 客户端处理 |
 |---|---|
 | `NOT_LOGGED_IN` | 提供连接 ChatGPT 入口 |
 | `PLAN_DENIED` | 当前账号未授权套餐，保留输入，重新发起授权 |
 | `UNVERIFIED` | 获得套餐权限后调用验证接口 |
-| `READY` | 可以提交任务 |
+| `READY` | 可以使用已验证的模型提交任务 |
 | `AUTH_EXPIRED` | 检查续期结果，需要重新授权时引导用户登录 |
 | `USAGE_LIMIT` | 暂停提交，提示检查套餐或应用用量，恢复后重新验证 |
 
@@ -85,7 +87,7 @@ curl --request GET 'http://127.0.0.1:17860/auth/callback?state=REDACTED_STATE&er
 curl --request POST 'http://127.0.0.1:17860/api/auth/verify'
 ```
 
-服务使用独立临时会话发起真实请求，验证应答包含本次随机标记且轮次成功结束。验证占用一个执行名额，不向任何角色的会话写入消息。验证成功后，符合条件的队列会继续调度，重启暂停的任务仍需逐条恢复。启动轮次后最多等待 120 秒，另需预留进程启动和授权续期时间。两个执行名额都在用时返回 HTTP 409 和 `BUSY`。查询状态时请使用 `GET /api/auth/status`，避免重复消耗额度。
+此无参接口验证平台默认模型。验证其他模型用 [`POST /api/models/verify`](#verify-model)。服务使用独立临时会话发起真实请求，验证应答包含本次随机标记且轮次成功结束。验证占用一个执行名额，不向任何角色的会话写入消息。验证成功后，符合条件的队列会继续调度，重启暂停的任务仍需逐条恢复。启动轮次后最多等待 120 秒，另需预留进程启动和授权续期时间。两个执行名额都在用时返回 HTTP 409 和 `BUSY`。查询状态时请使用 `GET /api/auth/status`，避免重复消耗额度。
 
 ```json
 {"status":"READY","loggedIn":true,"planAuthorized":true,"modelVerified":true}
@@ -101,7 +103,7 @@ curl --request POST 'http://127.0.0.1:17860/api/auth/logout'
 {"status":"NOT_LOGGED_IN","revocation":"CONFIRMED"}
 ```
 
-退出会清除本机凭据，保留本地历史及同一账号的注册绑定。主动退出会停止旧进程并取消排队任务，包括重启暂停的任务。等待本地文件审批的任务仍保留，未确认不会自动写入。直接重新授权同一账号会停止旧进程并保留排队任务，待重新验证。收到授权状态变化后，应重新查询受影响的任务。`revocation` 为 `CONFIRMED` 表示已确认远端撤销，`NOT_REQUIRED` 表示没有需撤销的刷新凭据，`UNCONFIRMED` 表示本地已退出但远端撤销未确认，可在 ChatGPT 设置中核查。退出账号后本地采样、阈值判断和站内告警仍可用。交接确认和模型分析需要有效授权。
+退出会清除本机凭据，保留本地历史及同一账号的注册绑定。主动退出会停止旧进程并取消排队任务，包括重启暂停的任务。等待本地审批的任务仍保留，未确认不会写文件或执行命令。直接重新授权同一账号会停止旧进程并保留排队任务，待重新验证。收到授权状态变化后，应重新查询受影响的任务。`revocation` 为 `CONFIRMED` 表示已确认远端撤销，`NOT_REQUIRED` 表示没有需撤销的刷新凭据，`UNCONFIRMED` 表示本地已退出但远端撤销未确认，可在 ChatGPT 设置中核查。退出账号后本地采样、阈值判断和站内告警仍可用。交接确认和模型分析需要有效授权。
 
 ## 2. 角色
 
@@ -161,7 +163,7 @@ curl --request PUT 'http://127.0.0.1:17860/api/agents/writer' --header 'Content-
 
 ### 停用角色
 
-有 `QUEUED`、`RUNNING`、`INTERRUPTING`、`WAITING_APPROVAL` 或 `SAVING` 任务时返回 HTTP 409 和 `ACTIVE_TASKS`，提示中包含相关任务 ID。重启后暂停的排队任务同样属于活动任务。停用后可以查看历史和调整资料，新建会话或提交任务会返回 HTTP 409 和 `AGENT_DISABLED`。成功停用时，一并暂停仍在运行的监控规则，已到停止时间的规则转为 `EXPIRED`。
+有 `QUEUED`、`RUNNING`、`INTERRUPTING`、`WAITING_APPROVAL` 或 `SAVING` 任务时返回 HTTP 409 和 `ACTIVE_TASKS`，提示中包含相关任务 ID。重启后暂停的排队任务以及项目中的 `PENDING_REVIEW` 任务也属于活动任务。停用后可以查看历史和调整资料，新建会话或提交任务会返回 HTTP 409 和 `AGENT_DISABLED`。成功停用时，一并暂停仍在运行的监控规则，已到停止时间的规则转为 `EXPIRED`。
 
 ```text
 curl --request POST 'http://127.0.0.1:17860/api/agents/43dd2220-2864-4570-a3b2-a33f692acdec/disable'
@@ -255,26 +257,28 @@ curl --request DELETE 'http://127.0.0.1:17860/api/agents/writer/memories/c257701
 
 ### 创建本地会话
 
-`title` 为会话标题，非空白，最多 120。此时不启动模型，`threadId` 和 `lastTaskId` 均为空。
+`title` 必填，非空白，最多 120。`projectId` 可选，最多 64，传入[已登记项目](#projects)的 ID。省略或传 null 保留无项目模式。创建后项目绑定固定，切换项目须新建会话。`model`、`reasoningEffort` 均可选，分别最多 128、32，用于设置[会话默认值](#model-settings)。两项均未设置时可以离线创建，否则需要读取模型目录并校验组合。创建会话不会发起推理，`threadId` 和 `lastTaskId` 均为 null。
+
+示例使用的 `example-model`、`medium` 和 `high` 仅演示字段格式，导入后请换成当前目录返回的模型与强度。项目目录和所有 ID 也需替换。
 
 ```text
-curl --request POST 'http://127.0.0.1:17860/api/agents/writer/conversations' --header 'Content-Type: application/json' --data-raw '{"title":"第一章大纲"}'
+curl --request POST 'http://127.0.0.1:17860/api/agents/writer/conversations' --header 'Content-Type: application/json' --data-raw '{"title":"第一章大纲","projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","model":"example-model","reasoningEffort":"medium"}'
 ```
 
 ```json
-{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章大纲","threadId":null,"lastTaskId":null,"lastTaskStatus":null,"createdAt":1798000002000,"updatedAt":1798000002000,"archived":false,"archivedAt":null}
+{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章大纲","threadId":null,"lastTaskId":null,"lastTaskStatus":null,"createdAt":1798000002000,"updatedAt":1798000002000,"archived":false,"archivedAt":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程"}
 ```
 
 ### 查询角色历史会话
 
-查询参数均可省略。`archived` 默认 `false`，仅查未归档会话。传 `true` 仅查已归档会话。`limit` 为每页记录数，1～100，默认 50。`offset` 为跳过的记录数，从 0 开始，默认 0。按最近更新时间 `updatedAt` 降序排列，同一毫秒按后创建的在前。`lastTaskId` 和 `lastTaskStatus` 是最近提交的任务 ID 和当前状态，无任务时均为 null。续聊时提交本地会话 `id`。
+查询参数均可省略。`projectId` 用于精确筛选项目，不传时包含所有项目和无项目会话。返回的 `projectId`、`projectName` 在无项目会话中均为 null。`archived` 默认 `false`，仅查未归档会话。传 `true` 仅查已归档会话。`limit` 为每页记录数，1～100，默认 50。`offset` 为跳过的记录数，从 0 开始，默认 0。按最近更新时间 `updatedAt` 降序排列，同一毫秒按后创建的在前。`lastTaskId` 和 `lastTaskStatus` 是最近提交的任务 ID 和当前状态，无任务时均为 null。续聊时提交本地会话 `id`。
 
 ```text
-curl --request GET 'http://127.0.0.1:17860/api/agents/writer/conversations?archived=false&limit=50&offset=0'
+curl --request GET 'http://127.0.0.1:17860/api/agents/writer/conversations?archived=false&projectId=ae969390-93ba-454b-90b1-d4bbaeb9d7d5&limit=50&offset=0'
 ```
 
 ```json
-[{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章大纲","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000008000,"archived":false,"archivedAt":null}]
+[{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章大纲","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000008000,"archived":false,"archivedAt":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程"}]
 ```
 
 ### 修改会话标题
@@ -286,7 +290,7 @@ curl --request PUT 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-
 ```
 
 ```json
-{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000009000,"archived":false,"archivedAt":null}
+{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000009000,"archived":false,"archivedAt":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程"}
 ```
 
 ### 归档会话
@@ -298,7 +302,7 @@ curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7
 ```
 
 ```json
-{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000010000,"archived":true,"archivedAt":1798000010000}
+{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000010000,"archived":true,"archivedAt":1798000010000,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程"}
 ```
 
 ### 取消归档
@@ -310,7 +314,7 @@ curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7
 ```
 
 ```json
-{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000011000,"archived":false,"archivedAt":null}
+{"id":"232ac137-12dd-4eb7-bf15-1203d5749352","agentId":"writer","title":"第一章定稿","threadId":"thread-example","lastTaskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","lastTaskStatus":"COMPLETED","createdAt":1798000002000,"updatedAt":1798000011000,"archived":false,"archivedAt":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程"}
 ```
 
 ### 查询历史消息
@@ -344,6 +348,9 @@ curl --request GET 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-
 | `progress` | 字符串 | 该任务保存的进度 |
 | `deliveryType` | 字符串 | `TEXT`、`MARKDOWN_FILE` 或 `TEXT_FILE`，范围调整后取当前版本 |
 | `fileName` | 字符串或 null | 文件交付时的文件名，纯文本为 null |
+| `projectId`、`projectName` | 字符串或 null | 入队时绑定的项目和当时的显示名，无项目则为 null |
+| `model`、`reasoningEffort` | 字符串或 null | 入队时确定的模型和推理强度。历史任务未记录的值可为空 |
+| `modelSource`、`reasoningEffortSource` | 字符串或 null | [选择来源](#model-settings)，旧记录可为空 |
 | `modelFinishedAt` | 整数或 null | 模型阶段结束时间，尚未结束或没有模型回执时可能为空。文件任务以 `finishedAt` 判断交付是否结束 |
 | `errorCode` | 字符串或 null | 失败、取消或待核对原因 |
 | `createdAt` | 整数 | 提交时间 |
@@ -357,55 +364,55 @@ curl --request GET 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-
 | `QUEUED` | 等待执行，可取消。重启后仍保持排队，标记 `restartPaused=true`，逐条恢复 |
 | `RUNNING` | 接收增量文本，轮次就绪后可追加要求或请求中断 |
 | `INTERRUPTING` | 等待轮次结束，不能提前当成已中断 |
-| `WAITING_APPROVAL` | 正文已生成，等待用户审批。可查看、调整、同意、拒绝或取消。重启后继续等待 |
-| `SAVING` | 已批准且正在保存，等待校验结果。禁止取消或重复写入 |
+| `WAITING_APPROVAL` | 等待用户核对文件交付或项目操作。可查看、同意、拒绝或取消，仅平台文本产物允许修改范围。重启后继续等待 |
+| `SAVING` | 已批准且正在保存文件或执行命令，等待结果。禁止取消或重复执行 |
 | `INTERRUPTED` | 已确认中断 |
-| `CANCELLED` | 排队或等待审批时取消、拒绝保存，或监控分析在请求模型前失效或被阻断。检查 `errorCode` 及关联建议 |
+| `CANCELLED` | 排队或等待审批时取消、拒绝操作，或监控分析在请求模型前失效或被阻断。检查 `errorCode` 及关联建议 |
 | `COMPLETED` | 已完成，通过结果接口查看产物，并根据 `reviewResult` 区分有无人工核对 |
 | `FAILED` | 执行失败，检查 `errorCode` |
 | `PENDING_REVIEW` | 结果未确认，先核对消息和进度，避免重复执行。重启时的 `RUNNING` 和 `INTERRUPTING` 任务进入该状态，`errorCode` 为 `SERVICE_RESTART` |
 
-服务重启后，`SAVING` 任务只核对已批准目标的文件大小和内容摘要。匹配则补记产物并完成，其他情况转为 `PENDING_REVIEW`，不会盲目重新写入。交接任务已经保存了授权材料，可以按普通任务恢复。监控建议任务重启时撤销旧建议并取消关联排队项，不能靠恢复旧任务重新分析。
+服务重启后，处于 `SAVING` 的平台产物任务只核对文件大小和内容摘要，匹配则补记产物并完成，其余转为 `PENDING_REVIEW`。处于 `SAVING` 的项目操作直接转为 `PENDING_REVIEW`。两类操作都不会自动重放。交接任务已经保存了授权材料，可以按普通任务恢复。监控建议任务重启时撤销旧建议并取消关联排队项，不能靠恢复旧任务重新分析。
 
 ### 提交任务
 
-路径中的 ID 为本地会话 ID。角色必须已启用，会话须未归档，授权状态需为 `READY`。`input` 为用户文本，非空白，最多 32000。HTTP 200 返回入队时的 `QUEUED` 快照，任务可能已开始，最终结果由任务状态决定。网络超时时先检查会话下的最近任务，避免重复提交。
+路径中的 ID 为本地会话 ID。角色必须已启用，会话须未归档，授权状态需为 `READY`，目标模型须已验证。`model`（最多 128）和 `reasoningEffort`（最多 32）可选，仅覆盖本次任务，[取值规则](#model-settings)与会话设置一致。项目从会话取得，不能在任务中切换目录。`input` 为用户文本，非空白，最多 32000。HTTP 200 返回入队时的 `QUEUED` 快照，任务可能已开始，最终结果由任务状态决定。网络超时时先检查会话下的最近任务，避免重复提交。
 
 | `deliveryType` | `fileName` | 用户收到的结果 |
 |---|---|---|
-| `TEXT` | 省略或 null | 直接返回文本。省略 `deliveryType` 时采用此模式，兼容旧请求 |
+| `TEXT` | 省略或 null | 默认模式。无项目时只返回文本，绑定项目时还可提交一项[项目操作申请](#project-approvals) |
 | `MARKDOWN_FILE` | 必填，扩展名 `.md` | 模型输出后申请保存一份 Markdown 文件 |
 | `TEXT_FILE` | 必填，扩展名 `.txt` | 模型输出后申请保存一份纯文本文件 |
 
 文件名最多 120 个 UTF-16 代码单元，扩展名忽略大小写。仅接受单个合法名称，禁止绝对路径、目录分隔符、首尾空白、以点开头的名称、控制字符、Windows 非法字符和保留设备名。只在角色独立目录新增文件，不覆盖现有文件。正文由模型生成，不能通过提交请求预先批准。
 
-**只返回文本**
+**请求文本回复**
 
 ```text
-curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"给出两条标题。","deliveryType":"TEXT","fileName":null}'
+curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"给出两条标题。","deliveryType":"TEXT","fileName":null,"model":"example-model","reasoningEffort":"high"}'
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 **生成 Markdown 并等待确认**
 
 ```text
-curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"只输出标题“雨停以后”。","deliveryType":"MARKDOWN_FILE","fileName":"标题.md"}'
+curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"只输出标题“雨停以后”。","deliveryType":"MARKDOWN_FILE","fileName":"标题.md","model":"example-model","reasoningEffort":"medium"}'
 ```
 
 ```json
-{"id":"cc976198-5985-4d82-9ae1-b913c419c021","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"只输出标题“雨停以后”。","progress":"","errorCode":null,"createdAt":1798000100000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"MARKDOWN_FILE","fileName":"标题.md","modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"cc976198-5985-4d82-9ae1-b913c419c021","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"只输出标题“雨停以后”。","progress":"","errorCode":null,"createdAt":1798000100000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"MARKDOWN_FILE","fileName":"标题.md","modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"medium","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 **生成 TXT 并等待确认**
 
 ```text
-curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"请写一段天气摘要。","deliveryType":"TEXT_FILE","fileName":"天气摘要.txt"}'
+curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"请写一段天气摘要。","deliveryType":"TEXT_FILE","fileName":"天气摘要.txt","model":"example-model","reasoningEffort":"medium"}'
 ```
 
-返回相同结构的入队快照，`deliveryType` 为 `TEXT_FILE`，`fileName` 为 `天气摘要.txt`。用户在 `input` 中提及文件但未指定文件交付类型时，后端只生成文本。
+返回相同结构的入队快照，`deliveryType` 为 `TEXT_FILE`，`fileName` 为 `天气摘要.txt`。用户在无项目会话中提及文件但未指定文件交付类型时，后端只生成文本。项目会话中的 `MARKDOWN_FILE` 和 `TEXT_FILE` 仍交付到角色产物目录，不能借此覆盖项目文件。
 
 ### 查询任务
 
@@ -416,7 +423,7 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null,"queueReason":null,"agentQueuePosition":null,"queuedAt":1798000003000,"waitingDurationMs":50,"durationMs":4950,"approvalId":null,"artifactId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null,"queueReason":null,"agentQueuePosition":null,"queuedAt":1798000003000,"waitingDurationMs":50,"durationMs":4950,"approvalId":null,"artifactId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 ### 追加要求
@@ -428,7 +435,7 @@ curl --request POST 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"RUNNING","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"RUNNING","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 ### 中断或取消
@@ -440,7 +447,7 @@ curl --request POST 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"INTERRUPTING","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"INTERRUPTING","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 ### 保存任务进度
@@ -452,19 +459,19 @@ curl --request PUT 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"已选定第二个标题。","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"已选定第二个标题。","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 ### 恢复重启暂停的排队任务
 
-仅适用于 `QUEUED` 且 `restartPaused=true` 的任务。恢复只解除该任务的暂停标记，保留原入队顺序和用户消息。前面有同角色的暂停任务时，须先恢复或取消队首。重复恢复或状态不符返回 HTTP 409 和 `NOT_PAUSED`。
+仅适用于 `QUEUED` 且 `restartPaused=true` 的任务。恢复保留原入队顺序、用户消息和已有模型设置。升级前未记录模型的任务将在首次恢复时确定模型和强度，需要该模型已通过验证。前面有同角色的暂停任务时，须先恢复或取消队首。重复恢复或状态不符返回 HTTP 409 和 `NOT_PAUSED`。
 
 ```text
 curl --request POST 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f36113bac5/resume' --header 'X-Agent-Id: writer'
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"QUEUED","turnId":null,"goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":null,"finishedAt":null,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 ### 人工核对待确认任务
@@ -476,7 +483,7 @@ curl --request POST 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2
 ```
 
 ```json
-{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"INTERRUPTED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":"SERVICE_RESTART","createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":1798000100000,"reviewResult":"INTERRUPTED","deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null}
+{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"INTERRUPTED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":"SERVICE_RESTART","createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":1798000100000,"reviewResult":"INTERRUPTED","deliveryType":"TEXT","fileName":null,"modelFinishedAt":null,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 ```
 
 <a id="events"></a>
@@ -498,7 +505,7 @@ event:message.delta
 data:{"taskId":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","delta":"雨停以后"}
 
 event:task.completed
-data:{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null}
+data:{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversationId":"232ac137-12dd-4eb7-bf15-1203d5749352","status":"COMPLETED","turnId":"turn-example","goal":"给出两条标题。","progress":"","errorCode":null,"createdAt":1798000003000,"startedAt":1798000003050,"finishedAt":1798000008000,"restartPaused":false,"reviewedAt":null,"reviewResult":null,"deliveryType":"TEXT","fileName":null,"modelFinishedAt":1798000008000,"sourceType":"USER","sourceId":null,"projectId":"ae969390-93ba-454b-90b1-d4bbaeb9d7d5","projectName":"示例工程","model":"example-model","reasoningEffort":"high","modelSource":"TASK","reasoningEffortSource":"TASK"}
 
 ```
 
@@ -515,7 +522,9 @@ data:{"id":"57071e1c-c63e-4d7e-bca2-b2f36113bac5","agentId":"writer","conversati
 | `task.reviewed` | 用户核对后的任务对象，检查 `reviewResult` 和 `reviewedAt` |
 | `task.failed` | 任务对象，区分 `FAILED` 和尚待核对的 `PENDING_REVIEW` |
 | `approval.created`、`approval.updated` | `agentId`、`conversationId`、`taskId`、`approvalId`、`version`、`status`。用事件中的审批 ID 和所属角色重新取详情 |
-| `task.waiting_approval`、`task.saving` | 任务快照，分别表示等待文件审批和已进入保存阶段 |
+| `task.waiting_approval`、`task.saving` | 任务快照，分别表示等待审批和已进入保存或执行阶段 |
+| `project.created`、`project.updated`、`project.deleted` | 只返回 `projectId`，重查本机项目列表 |
+| `project.operation.finished` | `agentId`、`taskId`、`approvalId` 和 `status`，据此重新读取审批详情和任务状态 |
 | `artifact.created` | `agentId`、`conversationId`、`taskId`、`artifactId`，打开产物详情时核对当前文件状态 |
 | `notification.created` | 完整通知对象。按 `id` 去重，桌面投递状态可能仍为 `PENDING` |
 | `notification.read` | 单条已读为 `{"id":"消息ID"}`，全部已读为 `{"all":true}` |
@@ -615,7 +624,13 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks?agentId=writer&conversation
       "fileName": null,
       "modelFinishedAt": 1798000008000,
       "sourceType": "USER",
-      "sourceId": null
+      "sourceId": null,
+      "projectId": "ae969390-93ba-454b-90b1-d4bbaeb9d7d5",
+      "projectName": "示例工程",
+      "model": "example-model",
+      "reasoningEffort": "high",
+      "modelSource": "TASK",
+      "reasoningEffortSource": "TASK"
     }
   ],
   "page": 1,
@@ -625,7 +640,7 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks?agentId=writer&conversation
 ```
 
 - `total` 是筛选后总数，超过最后一页时 `items` 为空数组，保留总数。无效状态、时间区间或分页参数返回 HTTP 400。
-- `goal` 最多展示前 120 个字符。查看全文使用结果接口。`sourceType`、`sourceId` 在列表项、任务快照及完整结果的 `task` 中含义相同。检索目标不会搜索交接材料。
+- `goal` 最多展示前 120 个字符。查看全文使用结果接口。`sourceType`、`sourceId`、`projectId`、`projectName`、`model`、`reasoningEffort`、`modelSource`、`reasoningEffortSource` 在列表项、任务快照及完整结果的 `task` 中含义相同。检索目标不会搜索交接材料。
 - `queuedAt` 与 `createdAt` 相同。`waitingDurationMs` 从入队计算到实际开始，仍在排队时计算到当前时间，未开始就终止的任务计算到终止时刻。`durationMs` 不含排队时间，未开始时为 null，开始后优先计算到 `modelFinishedAt`，该字段为空时取 `finishedAt` 或当前时刻。文件任务的审批与保存耗时不计入模型时长。两种耗时均以毫秒计，最小值为 0。
 - 仅 `QUEUED` 任务有 `agentQueuePosition`，从 1 开始，按同角色完整队列计算，包含重启后暂停的任务。分页和筛选不改变排位。
 - `queueReason` 可能为 `RESTART_PAUSED`（重启后待确认）、`WAITING_APPROVAL`（同角色前一任务等待审批）、`SAVING`（同角色前一任务正在保存）、`AUTH_REQUIRED`（需授权）、`USAGE_LIMIT`（用量受限）、`MODEL_UNAVAILABLE`（模型待验证或暂不可用）、`AGENT_BUSY`（同角色执行中或前方还有任务）、`GLOBAL_LIMIT`（全局并发已满）。非排队任务或暂时没有阻塞原因时为 null。
@@ -671,11 +686,19 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f
     "fileName": null,
     "modelFinishedAt": 1798000008000,
     "sourceType": "USER",
-    "sourceId": null
+    "sourceId": null,
+    "projectId": "ae969390-93ba-454b-90b1-d4bbaeb9d7d5",
+    "projectName": "示例工程",
+    "model": "example-model",
+    "reasoningEffort": "high",
+    "modelSource": "TASK",
+    "reasoningEffortSource": "TASK"
   },
   "agentName": "写作助手",
   "conversationTitle": "第一章大纲",
-  "additionalInputs": ["请保留雨景。"],
+  "additionalInputs": [
+    "请保留雨景。"
+  ],
   "output": "雨停以后、旧城时钟",
   "durationMs": 4950,
   "approvalId": null,
@@ -687,7 +710,9 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f
 `task.goal` 保留完整初始目标。`additionalInputs` 按写入顺序列出追加的用户要求，无追加时为空数组。`output` 是该任务已保存的模型文本，尚无回复时为空字符串。运行中、失败或中断的任务也可查看已有部分内容，是否完成以 `task.status` 为准。 `approvalId`、`artifactId` 与任务详情含义一致，`operations` 是该任务全部审批版本的操作记录。修改交付正文不会改写模型的原始 `output`，当前文件内容以审批详情中的 `content` 为准。
 
 <a id="approvals"></a>
-## 9. 文件审批中心
+## 9. 文件与命令审批中心
+
+本节的查询、批准和拒绝接口也适用于[项目文件及命令申请](#project-approvals)。请按审批记录的 `deliveryType` 区分操作。项目操作不得调用调整范围接口，不产生可下载的角色产物。以下文件示例展示原有的平台文本产物流程。
 
 用户提交 `MARKDOWN_FILE` 或 `TEXT_FILE` 任务，模型完成文本生成后，任务进入 `WAITING_APPROVAL`。平台保存待确认的正文快照和审批记录，用户明确同意前不会创建目标文件。没有超时自动批准。原有的 `/review` 用于事后核对不确定的执行结果，不能授权保存。
 
@@ -703,9 +728,9 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/57071e1c-c63e-4d7e-bca2-b2f
 
 | 审批 `status` | 当前版本的含义 |
 |---|---|
-| `PENDING` | 等待用户确认，允许批准、拒绝或修改 |
+| `PENDING` | 等待用户确认，允许批准或拒绝，平台文本产物还可修改范围 |
 | `APPROVED` | 已授权本次操作，具体执行结果取 `taskStatus` 和 `errorCode` |
-| `REJECTED` | 用户拒绝本次保存，任务取消 |
+| `REJECTED` | 用户拒绝本次操作，任务取消 |
 | `SUPERSEDED` | 用户修改范围，生成了新版本，旧版不可再批准 |
 | `CANCELLED` | 等待期间用户通过任务中断接口取消，审批同时关闭 |
 
@@ -738,7 +763,7 @@ curl --request GET 'http://127.0.0.1:17860/api/approvals?agentId=writer&taskId=c
 }
 ```
 
-`id` 是本次审批 ID。`version` 从 1 开始，`taskStatus` 取关联任务的当前状态。`sizeBytes`、`sha256` 对应正文的 UTF-8 字节数和 SHA-256 十六进制摘要。`createdAt` 为申请时刻，`decidedAt` 为决策或失效时刻，待审批时为 null。
+`id` 是本次审批 ID。`version` 从 1 开始，`taskStatus` 取关联任务的当前状态。`sizeBytes`、`sha256` 对应审批内容的 UTF-8 字节数和 SHA-256 十六进制摘要。项目文件的原文摘要另见 `projectOperation.change.sha256`。`createdAt` 为申请时刻，`decidedAt` 为决策或失效时刻，待审批时为 null。
 
 ### 审批统计
 
@@ -758,12 +783,13 @@ curl --request GET 'http://127.0.0.1:17860/api/approvals/statistics?agentId=writ
 
 | 字段 | 含义 |
 |---|---|
-| `content`、`relativePath` | 本版本待保存的完整正文及相对平台数据目录的路径。不可自行拼接绝对路径提交 |
-| `action`、`impact`、`verification` | 操作类型 `SAVE_TEXT_FILE`、影响说明和校验方法。批准前应展示角色、任务、文件名、正文和上述信息 |
+| `projectOperation`、`executionResult` | [项目操作范围和命令结果](#project-approvals)，平台产物审批中两者均为 null |
+| `content`、`relativePath` | 平台产物审批下，本版本待保存的完整正文及相对平台数据目录的路径。不可自行拼接绝对路径提交 |
+| `action`、`impact`、`verification` | 平台产物操作类型为 `SAVE_TEXT_FILE`，同时返回影响说明和校验方法。批准前应展示角色、任务、文件名、正文和上述信息 |
 | `artifactId`、`errorCode` | 当前审批版本的已验证产物 ID 和关联任务的错误码，无值时分别为 null |
 | `operations` | 该任务所有审批版本的历史操作，按记录 ID 升序。包含字符串 `id`、`taskId`、`approvalId`、动作 `action`、处理结果 `result` 和毫秒时间 `createdAt` |
 
-审计动作包括 `REQUEST`（申请）、`REVISE`（原版本失效）、`APPROVE`（批准）、`REJECT`（拒绝）、`CANCEL`（取消）、`SAVE`（保存）和 `RECOVER`（重启核验）。决策记录的 `result` 是审批状态，保存和恢复记录的值可为 `COMPLETED` 或具体错误码。详情中的 `operations` 与任务完整结果的同名字段使用相同结构。
+审计动作包括 `REQUEST`（申请）、`REVISE`（原版本失效）、`APPROVE`（批准）、`REJECT`（拒绝）、`CANCEL`（取消）、`SAVE`（保存平台产物）、`PROJECT_FILE`（写项目文件）、`PROJECT_COMMAND`（执行命令）和 `RECOVER`（重启核验）。决策记录的 `result` 是审批状态，保存和恢复记录的值可为 `COMPLETED` 或具体错误码。详情中的 `operations` 与任务完整结果的同名字段使用相同结构。
 
 ```text
 curl --request GET 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31f-f349e821cc04' --header 'X-Agent-Id: writer'
@@ -800,13 +826,15 @@ curl --request GET 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31f
       "result": "PENDING",
       "createdAt": 1798000105000
     }
-  ]
+  ],
+  "projectOperation": null,
+  "executionResult": null
 }
 ```
 
 ### 同意保存
 
-请求体仅包含必填正整数 `version`，使用用户实际查看的审批版本。目标、正文和摘要由服务端读取。一次授权只新增这一个文件。保存成功后可按 `artifactId` 获取产物。
+请求体仅包含必填正整数 `version`，使用用户实际查看的审批版本。目标、正文和摘要由服务端读取。平台产物的一次授权只新增这一个文件。保存成功后可按 `artifactId` 获取产物。
 
 ```text
 curl --request POST 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31f-f349e821cc04/approve' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"version":1}'
@@ -859,7 +887,9 @@ curl --request POST 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31
       "result": "COMPLETED",
       "createdAt": 1798000110100
     }
-  ]
+  ],
+  "projectOperation": null,
+  "executionResult": null
 }
 ```
 
@@ -916,13 +946,15 @@ curl --request POST 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31
       "result": "REJECTED",
       "createdAt": 1798000110000
     }
-  ]
+  ],
+  "projectOperation": null,
+  "executionResult": null
 }
 ```
 
 ### 调整保存范围
 
-仅处理待审批版本。`version` 为当前正整数版本，`deliveryType` 必须为 `MARKDOWN_FILE` 或 `TEXT_FILE`，`fileName` 必须按所选类型重新提交。`content` 可选，省略或传 null 时沿用当前审批正文。若修改则须为有效非空白文本，最多 32000。修改文件名、交付格式或正文均产生新审批 ID 和新版本，不重新调用模型。
+仅处理平台文本产物的待审批版本。`version` 为当前正整数版本，`deliveryType` 必须为 `MARKDOWN_FILE` 或 `TEXT_FILE`，`fileName` 必须按所选类型重新提交。`content` 可选，省略或传 null 时沿用当前审批正文。若修改则须为有效非空白文本，最多 32000。修改文件名、交付格式或正文均产生新审批 ID 和新版本，不重新调用模型。
 
 ```text
 curl --request PUT 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31f-f349e821cc04/scope' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"version":1,"deliveryType":"TEXT_FILE","fileName":"新版标题.txt","content":"天晴了"}'
@@ -975,7 +1007,9 @@ curl --request PUT 'http://127.0.0.1:17860/api/approvals/b1384938-8b97-4a49-b31f
       "result": "PENDING",
       "createdAt": 1798000110100
     }
-  ]
+  ],
+  "projectOperation": null,
+  "executionResult": null
 }
 ```
 
@@ -2161,7 +2195,7 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/f918298d-d0ab-4d9d-975f-92e
 
 用户为已完成的任务记录实际结果和结论。每个任务最多保留一条经验，用户确认后才用于后续推理。保存、确认和删除均在本机完成，不触发模型请求，也不会自动改写角色的偏好或决定。
 
-普通任务、交接和续接只使用本角色已确认的非监控经验。策略分析只使用本角色同一规则、同一版本的已确认监控经验。每次按确认时间从新到旧选取最多 5 条，总计不超过 4000 个 UTF-16 代码单元，放不下完整一条时停止追加。删除监控规则后，相关经验仍可查阅、删除，不再用于策略分析。
+普通任务只使用同一角色、同一项目已确认的非监控经验。无项目任务、交接和续接只使用本角色无项目的非监控经验。策略分析只使用本角色同一规则、同一版本的已确认监控经验。每次按确认时间从新到旧选取最多 5 条，总计不超过 4000 个 UTF-16 代码单元，放不下完整一条时停止追加。删除监控规则后，相关经验仍可查阅、删除，不再用于策略分析。
 
 ### 查询角色经验列表
 
@@ -2542,3 +2576,295 @@ curl --request GET 'http://127.0.0.1:17860/api/tasks/cc976198-5985-4d82-9ae1-b91
 ```
 
 用 `sourceTaskId` 和 `targetTaskId` 判断续接方向。记录的 `artifactId` 指向源材料，`deliveryType` 和 `fileName` 反映目标任务当前的交付范围。目标处于 `WAITING_APPROVAL` 时，用 `targetTaskId` 查询其独立的 `approvalId`。新文件须另行批准，交付成功后从新任务查询产物。
+
+<a id="projects"></a>
+## 19. 本机项目与目录
+
+项目属于本机平台，可以被多个角色选择。项目管理接口无需 `X-Agent-Id`。项目登记不会扫描并上传全部源代码。创建绑定项目的会话后，模型可按任务需要查看目录、按名称搜索和读取项目文本，读取的内容可能发给当前授权模型。选择项目前应确认有权向模型提供这些文件。目录和凭据过滤不能保证发现所有敏感内容。
+
+### 添加项目
+
+`name` 和 `rootPath` 必填且非空白，分别最多 120 和 2048。`rootPath` 使用运行后端的 Windows 电脑上已经存在且可读的本机绝对目录。登记不会创建目录。拒绝盘符根、网络路径、路径跳转和与平台数据目录重叠的路径。请确保项目目录和示例 ID 已替换。
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/projects' --header 'Content-Type: application/json' --data-raw '{"name":"示例工程","rootPath":"D:\\Work\\demo"}'
+```
+
+```json
+{
+  "id": "ae969390-93ba-454b-90b1-d4bbaeb9d7d5",
+  "name": "示例工程",
+  "rootPath": "D:\\Work\\demo",
+  "available": true,
+  "createdAt": 1798000001000,
+  "updatedAt": 1798000001000,
+  "lastUsedAt": null
+}
+```
+
+`id` 用作[创建会话](#创建本地会话)时的 `projectId`。`available` 反映查询时目录是否仍能访问且与原登记目录一致。`lastUsedAt` 在尚未使用时为 null。创建项目会话和执行项目任务都会更新最后使用时间。
+
+### 项目列表
+
+无参数，返回上述项目对象数组，按最近使用、最近创建倒序排列，不含已移除的项目。不可用项目仍可查看或解除关联。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/projects'
+```
+
+### 项目详情
+
+返回单个项目对象。路径失效或目录被替换时，`available=false`，客户端应暂停目录操作。恢复使用前应重新检查项目或另行登记。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/projects/ae969390-93ba-454b-90b1-d4bbaeb9d7d5'
+```
+
+### 修改项目名称
+
+仅接受必填 `name`，规则同创建。返回更新后的项目对象。不能通过改名把已有会话指向另一个目录。
+
+```text
+curl --request PUT 'http://127.0.0.1:17860/api/projects/ae969390-93ba-454b-90b1-d4bbaeb9d7d5' --header 'Content-Type: application/json' --data-raw '{"name":"示例工程第二版"}'
+```
+
+### 浏览项目目录
+
+`path` 是项目内相对目录，最多 1024。省略或传 `.` 浏览根目录，子目录用 `/` 分隔，中文和特殊字符须按 URL 查询参数编码。每次只列出指定目录的直接子项，最多扫描 5000 项、返回 200 项。`truncated=true` 表示结果不完整。`items[].path` 一律相对项目根，`directory` 表示是否为目录，目录的 `sizeBytes` 为 0。列表不含文件正文，展示文件名不代表允许读取其内容。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/projects/ae969390-93ba-454b-90b1-d4bbaeb9d7d5/files?path=src'
+```
+
+```json
+{"items":[{"path":"src/main","directory":true,"sizeBytes":0},{"path":"src/Example.java","directory":false,"sizeBytes":134}],"truncated":false}
+```
+
+后端只允许在登记目录内访问受支持的文件。拒绝越界路径、链接、联接点和受限路径，目录列表会过滤 `.git`、`.env`、密钥文件以及 `target`、`node_modules` 等条目。读取或变更单个文件限 128 KiB 以内的 UTF-8 文本。包含明显凭据的内容也可能被拒绝。项目资料只在当前项目关联的会话内按需读取，角色通用设定和长期记忆仍按角色共享。[角色经验](#experiences)另按项目隔离。
+
+### 解除项目关联
+
+无请求体，成功返回 HTTP 204。保留本机源文件与会话历史，旧会话不会自动切换到无项目模式。重新登记同一路径后使用新的 `projectId` 新建会话。项目内仍有排队、运行、中断中、待审批、保存中或待核对任务时返回 409 和 `ACTIVE_TASKS`。
+
+```text
+curl --request DELETE 'http://127.0.0.1:17860/api/projects/ae969390-93ba-454b-90b1-d4bbaeb9d7d5'
+```
+
+| HTTP 状态 | `code` | 客户端处理 |
+|---|---|---|
+| 400 | `INVALID_PROJECT_PATH` | 改用有效本机绝对目录 |
+| 403 | `PROJECT_PATH_DENIED` | 停止访问被限制的路径或内容 |
+| 404 | `PROJECT_NOT_FOUND` | 刷新项目列表，确认项目仍在登记中 |
+| 409 | `PROJECT_EXISTS` | 选择已登记项目，避免重复添加 |
+| 409 | `PROJECT_UNAVAILABLE`、`PROJECT_FILE_UNAVAILABLE` | 检查目录或文件是否被替换，以及当前用户权限 |
+
+<a id="models"></a>
+## 20. 模型与推理强度
+
+获取目录和设置需要可用的套餐授权，不触发文本推理。模型目录由本机 Codex 提供。是否可用按账号和具体模型验证，不能只看目录是否列出、是否为默认模型，也不能根据另一个模型的验证结果推断。下列 `example-model`、`medium`、`high` 是示例值，导入前请按目录中的 `model`、`defaultReasoningEffort` 和 `supportedReasoningEfforts[].reasoningEffort` 替换。
+
+### 获取模型目录
+
+无参数，返回数组。`id` 为目录条目标识，验证、设置和提交任务使用 `model` 字段。`isDefault` 为 Codex 目录默认标志，平台默认设置另查 `/api/model-settings`。`inputModalities` 仅描述目录能力，当前任务接口仍接受文本输入。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/models'
+```
+
+```json
+[
+  {
+    "id": "example-entry",
+    "model": "example-model",
+    "displayName": "示例模型",
+    "description": "演示模型目录的数据结构",
+    "isDefault": true,
+    "defaultReasoningEffort": "medium",
+    "supportedReasoningEfforts": [
+      {"reasoningEffort": "medium", "description": "常规任务"},
+      {"reasoningEffort": "high", "description": "复杂分析"}
+    ],
+    "inputModalities": ["text"],
+    "verified": false
+  }
+]
+```
+
+### 主动刷新目录
+
+无请求体。返回结构与获取模型目录相同。刷新重读目录，不调用验证、不改变已入队任务选择，也不会用目录结果替代验证。
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/models/refresh'
+```
+
+<a id="verify-model"></a>
+### 验证指定模型
+
+`model` 必填，非空白，最多 128。`reasoningEffort` 可选，最多 32。验证会消耗套餐额度，使用独立临时会话，不写入角色历史。成功仅将该模型标为已验证，之后切换至同一模型支持的其他强度无需逐档重新验证。未通过验证时不得代替用户切换其他模型。账号失效、套餐权限不足或额度受限时按[授权状态](#查询当前状态)处理。
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/models/verify' --header 'Content-Type: application/json' --data-raw '{"model":"example-model","reasoningEffort":"high"}'
+```
+
+```json
+{"status":"READY","loggedIn":true,"planAuthorized":true,"modelVerified":true,"model":"example-model","reasoningEffort":"high","verified":true}
+```
+
+<a id="model-settings"></a>
+### 默认设置、继承和单次覆盖
+
+三个设置接口均使用 GET 读取和 PUT 全量替换本层设置。PUT 的 `model`（最多 128）和 `reasoningEffort`（最多 32）都可选。省略字段与传 null 均表示清除该字段的本层覆盖。提交 `{}` 清空整层。只改强度并保留本层模型时，要把本层 `model` 一起提交。空字符串不能用来清除覆盖。
+
+后端按平台、角色、会话、单次任务的顺序依次覆盖。平台未设置模型时先看启动项 `platform.model`，留空时取目录中 `isDefault=true` 的模型。切换为不同的模型会清除上一模型继承来的强度，未指定新强度时采用新模型默认值。同一模型可继承上层强度。显式指定不受支持的组合将被拒绝。
+
+GET 和 PUT 的响应均包含本层原始值与 `effective`。前两项为 null 时仍可能存在有效的继承值。
+
+```json
+{
+  "model": null,
+  "reasoningEffort": "high",
+  "effective": {
+    "model": "example-model",
+    "reasoningEffort": "high",
+    "modelSource": "AGENT",
+    "reasoningEffortSource": "CONVERSATION"
+  }
+}
+```
+
+`modelSource` 和 `reasoningEffortSource` 分别表示各自的来源，取值为 `PLATFORM`、`AGENT`、`CONVERSATION` 或 `TASK`。`TASK` 只出现在任务的最终配置中。强度来源还可取 `MODEL_DEFAULT`，表示使用选定模型自身的默认档位。
+
+#### 平台设置
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/model-settings'
+```
+
+```text
+curl --request PUT 'http://127.0.0.1:17860/api/model-settings' --header 'Content-Type: application/json' --data-raw '{"model":"example-model","reasoningEffort":"medium"}'
+```
+
+#### 角色设置
+
+角色由路径指定。对尚未显式设置的会话，角色设置会影响下一条新任务。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/agents/writer/model-settings'
+```
+
+```text
+curl --request PUT 'http://127.0.0.1:17860/api/agents/writer/model-settings' --header 'Content-Type: application/json' --data-raw '{"model":"example-model","reasoningEffort":"high"}'
+```
+
+#### 会话设置
+
+必须带会话所属角色头。已归档会话允许读取，需取消归档后才能修改。创建会话时也可直接提交这两个字段。
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/model-settings' --header 'X-Agent-Id: writer'
+```
+
+```text
+curl --request PUT 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/model-settings' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"model":null,"reasoningEffort":"high"}'
+```
+
+单次覆盖使用[提交任务](#提交任务)中的同名字段。服务在入队时记录项目、模型、推理强度和来源。后续修改设置、排队等待或重启恢复不会改变已记录的值。升级前没有选择记录的暂停任务，在用户首次手动恢复时按当时配置确定。追加要求只补充正在执行的轮次，不支持中途换模型。交接、续接和策略分析新建无项目会话，使用执行角色的默认设置，不会自动获得源项目权限。
+
+| HTTP 状态 | `code` | 客户端处理 |
+|---|---|---|
+| 400 | `MODEL_NOT_FOUND` | 刷新目录，使用可见模型的 `model` 值 |
+| 400 | `UNSUPPORTED_REASONING_EFFORT` | 按当前模型支持列表重新选档 |
+| 409 | `UNVERIFIED` | 验证目标模型后再提交任务 |
+| 409 | `AUTH_CHANGED` | 重新获取授权状态、模型列表和设置 |
+| 409 | `MODEL_MISMATCH` | 检查请求与返回的模型。若已入队，查任务 `errorCode` |
+| 502 | `MODEL_CATALOG_EMPTY`、`MODEL_CATALOG_INVALID` | 检查本机 Codex 目录，保留用户输入并稍后刷新 |
+
+<a id="project-approvals"></a>
+## 21. 项目文件与命令审批
+
+绑定项目的 `TEXT` 任务可以请求**一项**项目操作。模型可读取项目文本、提交操作建议。只有当本轮成功结束且生成了结构化提案，服务才生成一条 `PENDING` 审批。文本中的代码块或命令不会自行执行。未批准、被拒绝或中断的任务都不能据此改文件或运行命令。
+
+### 申请与核对
+
+以下是两个独立的[任务提交](#提交任务)示例。任务 `deliveryType` 保持 `TEXT`。客户端从 `approval.created` 或任务详情的 `approvalId` 查找审批，按**审批记录**的 `deliveryType` 区分 `PROJECT_FILE` 和 `PROJECT_COMMAND`。未收到审批 ID 时不要依据模型回复显示“已修改”或“已执行”。
+
+**请求新增项目文件**
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"请申请在项目根目录新增 NOTES.md，内容为一行“用法说明”，保留末尾换行。","deliveryType":"TEXT","fileName":null,"model":"example-model","reasoningEffort":"medium"}'
+```
+
+**请求执行命令**
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/conversations/232ac137-12dd-4eb7-bf15-1203d5749352/tasks' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"input":"请申请执行 java --version，检查当前 Java 版本。","deliveryType":"TEXT","fileName":null,"model":"example-model","reasoningEffort":"medium"}'
+```
+
+**按本次审批 ID 获取详情**
+
+```text
+curl --request GET 'http://127.0.0.1:17860/api/approvals/efbc828b-090c-4ce8-ac74-61a627f77508' --header 'X-Agent-Id: writer'
+```
+
+[审批详情](#审批详情与操作记录)中的 `projectOperation` 保存审批快照。客户端应展示角色、任务、项目、`reason`（原因）、`impact`（影响）、`verification`（验证方式）和下表对应内容。`action` 与审批记录的 `deliveryType` 一致。顶层 `content` 和 `artifactId` 为 null，`sizeBytes` 和 `sha256` 对应后端保存的整个提案 JSON，不应作为项目文件的长度或摘要。审批快照可能包含源代码和本机路径，请勿发往公共日志。
+
+| 操作 | 核对字段 | 执行范围 |
+|---|---|---|
+| `PROJECT_FILE` | `change.path`、`before`、`after`、`diff`、`sha256`，`command=null` | 对比完整原文与拟写入内容。`before` 和原文摘要 `sha256` 同为 null 表示只新增，已有空文件的 `before` 是空串。父目录须存在，不支持删除或移动 |
+| `PROJECT_COMMAND` | `command.projectRoot`、`cwd`、`command` 参数数组、`executable`、`sha256`、`indexSha256`，`change=null` | 展示项目根、实际工作目录、完整程序路径及参数。程序和 Git 索引在执行前按摘要复核。无需索引的命令 `indexSha256=null` |
+
+文件审批的 `fileName` 与 `relativePath` 都是项目内相对路径。以下为新增文件时 `projectOperation` 字段的示例值。
+
+```json
+{
+  "projectId": "ae969390-93ba-454b-90b1-d4bbaeb9d7d5",
+  "action": "PROJECT_FILE",
+  "reason": "记录项目用法",
+  "impact": "在项目根目录新增 NOTES.md",
+  "verification": "回读并比对正文和末尾换行",
+  "change": {
+    "path": "NOTES.md",
+    "before": null,
+    "after": "用法说明\n",
+    "diff": "@@ -0,0 +1,1 @@\n+用法说明\n",
+    "sha256": null
+  },
+  "command": null
+}
+```
+
+命令审批的 `fileName` 是展示用的命令文本，`relativePath=null`。只支持以下三组精确参数，不能追加选项、拼接其他命令或运行项目脚本。`cwd` 为实际程序所在目录，与所选项目根目录分别显示。
+
+| `projectOperation.command.command` | 读取范围 |
+|---|---|
+| `["java","--version"]` | 后端使用的 Java 版本 |
+| `["git","--version"]` | 本机系统安装的 Git 版本 |
+| `["git","ls-files","--cached"]` | 从所选项目的 Git 索引快照列出允许展示的已跟踪路径。需要普通 `.git/index` 文件，最大 8 MiB。执行时使用隔离的 Git 元数据，不加载项目脚本 |
+
+### 本次批准或拒绝
+
+沿用同一组审批接口，请求体只传用户刚核对过的正整数 `version`。请按用户的明确决定选择其中一个请求，严禁自动提交。项目操作不允许通过 `PUT /api/approvals/{id}/scope` 改写。需更改范围时先拒绝原提案，再通过新任务发起新的审批。
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/approvals/efbc828b-090c-4ce8-ac74-61a627f77508/approve' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"version":1}'
+```
+
+```text
+curl --request POST 'http://127.0.0.1:17860/api/approvals/efbc828b-090c-4ce8-ac74-61a627f77508/reject' --header 'X-Agent-Id: writer' --header 'Content-Type: application/json' --data-raw '{"version":1}'
+```
+
+批准、拒绝均返回当前审批详情。审批 `status=APPROVED` 只说明用户同意了本次操作，执行结果以 `taskStatus`、`errorCode` 和 `executionResult` 为准。重复批准同一版本只返回现状。请求超时或 SSE 中断时先查审批详情。项目文件和命令的执行记录分别使用审计动作 `PROJECT_FILE` 和 `PROJECT_COMMAND`。拒绝后审批为 `REJECTED`、任务为 `CANCELLED`，该版本不再允许执行。
+
+命令有执行结果时返回 `executionResult`，其余情况为 null。执行时间上限 10 秒，最多保留约 16 KiB 输出，`truncated` 标记截断，非零退出码时隐藏原始错误输出。以下为 `executionResult` 示例值。
+
+```json
+{"exitCode":0,"timedOut":false,"output":"openjdk 21.0.11\n","durationMs":82,"truncated":false}
+```
+
+| `taskStatus` | 示例 `errorCode` | 客户端处理 |
+|---|---|---|
+| `COMPLETED` | null | 已核验文件或命令成功。项目操作不产生 `artifactId` |
+| `FAILED` | `PROJECT_FILE_CHANGED`、`COMMAND_CHANGED` | 原审批范围已不适用，先查看最新文件或程序，再发起独立审批 |
+| `FAILED` | `COMMAND_UNAVAILABLE`、`COMMAND_FAILED`、`PROJECT_FILE_UNAVAILABLE` | 检查本机环境、文件权限或命令结果，不能自动重试 |
+| `PENDING_REVIEW` | `COMMAND_TIMEOUT`、`COMMAND_UNCERTAIN`、`WRITE_UNCERTAIN`、`OPERATION_UNCERTAIN`、`SERVICE_RESTART` | 先核查是否已执行和实际结果，再决定如何[人工核对](#人工核对待确认任务)。服务不会重放这次操作 |

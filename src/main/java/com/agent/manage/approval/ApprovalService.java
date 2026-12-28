@@ -7,6 +7,17 @@ import com.agent.manage.common.Events;
 import com.agent.manage.common.SafeLog;
 import com.agent.manage.notification.NotificationService;
 import com.agent.manage.task.TaskStore.Task;
+import com.agent.manage.project.ProjectCommands;
+import com.agent.manage.project.CommandExecutions;
+import com.agent.manage.project.ProjectChanges;
+import com.agent.manage.task.TaskSteps;
+import com.agent.manage.skill.SkillApprovals;
+import com.agent.manage.skill.SkillApprovals.Proposal;
+import com.agent.manage.skill.SkillApprovals.Result;
+import com.agent.manage.skill.SkillExecutions.Outcome;
+import com.agent.manage.project.ProjectOperation;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
@@ -31,7 +42,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** 审批只授权当前任务、当前版本的一份文件。领取和结算各用短事务，文件操作在事务外执行。 */
+/** 一次决定只授权当前任务、当前版本的一项操作。领取和结算各用短事务，文件操作在事务外执行。 */
 @Service
 public class ApprovalService {
     private static final Logger LOG = LoggerFactory.getLogger(ApprovalService.class);
@@ -45,6 +56,24 @@ public class ApprovalService {
                r.delivery_type, r.file_name, r.size_bytes, r.sha256, r.created_at, r.decided_at
         """;
     private static final DataClassRowMapper<Item> ITEM = new DataClassRowMapper<>(Item.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private ProjectChanges changes;
+    private CommandExecutions executions;
+    private TaskSteps steps;
+    private SkillApprovals skills;
+
+    @Autowired
+    public void bindSkills(SkillApprovals skills) {
+        this.skills = skills;
+    }
+
+    @Autowired
+    public void bindProjects(ProjectChanges changes, CommandExecutions executions, TaskSteps steps) {
+        this.changes = changes;
+        this.executions = executions;
+        this.steps = steps;
+    }
+
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
     private final ArtifactService artifacts;
@@ -62,7 +91,10 @@ public class ApprovalService {
         this.publisher = publisher;
     }
 
-    public record Filter(String agentId, String taskId, String status) {
+    public record Filter(String agentId, String taskId, String status, String deliveryType) {
+        public Filter(String agentId, String taskId, String status) {
+            this(agentId, taskId, status, null);
+        }
     }
 
     public record Scope(@NotNull @Positive @JsonDeserialize(using = ApprovalVersionDeserializer.class) Integer version,
@@ -85,7 +117,9 @@ public class ApprovalService {
     }
 
     public record Detail(@JsonUnwrapped Item item, String content, String relativePath, String action, String impact,
-                         String verification, String artifactId, String errorCode, List<Operation> operations) {
+                         String verification, String artifactId, String errorCode, List<Operation> operations,
+                         ProjectOperation projectOperation, ProjectCommands.Result executionResult,
+                         Map<String,Object> skillChange, Map<String,Object> skillScript, Result skillResult) {
     }
 
     /** 列表保留历史审批版本，只返回摘要，必须按角色查看正文。 */
@@ -135,6 +169,14 @@ public class ApprovalService {
             where += " AND r.status=?";
             args.add(filter.status());
         }
+        if (filter.deliveryType() != null) {
+            if (!Set.of("TEXT_FILE", "MARKDOWN_FILE", "PROJECT_FILE", "PROJECT_FILE_BATCH", "PROJECT_COMMAND",
+                "SKILL_SCRIPT", "SKILL_CHANGE").contains(filter.deliveryType())) {
+                throw new ApiException(400, "BAD_REQUEST", "审批类型无效");
+            }
+            where += " AND r.delivery_type=?";
+            args.add(filter.deliveryType());
+        }
         return where;
     }
 
@@ -151,21 +193,37 @@ public class ApprovalService {
         return transactions.execute(tx -> {
             Request request = get(agent, id);
             Item item = request.item();
+            if (skillAction(item)) {
+                boolean script = "SKILL_SCRIPT".equals(item.deliveryType());
+                var data = decode(request.content(), Proposal.class).payload();
+                return new Detail(item, null, null, item.deliveryType(), (String) data.get("impact"),
+                    null, null, request.errorCode(), history(agent, item.taskId()), null, null,
+                    script ? null : data, script ? data : null,
+                    request.result() == null ? null : decode(request.result(), Result.class));
+            }
+            if (projectAction(item)) {
+                ProjectOperation op = decode(request.content(), ProjectOperation.class);
+                return new Detail(item, null, op.change() == null ? null : op.change().path(), op.action(),
+                    op.impact(), op.verification(), null, request.errorCode(), history(agent, item.taskId()), op,
+                    request.result() == null ? null : decode(request.result(), ProjectCommands.Result.class), null, null, null);
+            }
             return new Detail(item, request.content(), ArtifactService.relativePath(agent, item.taskId(), item.fileName()),
                 "SAVE_TEXT_FILE", "仅新增一份文件，禁止覆盖已有文件。", "保存后核对文件大小和 SHA-256 内容摘要。",
-                request.artifactId(), request.errorCode(), history(agent, item.taskId()));
+                request.artifactId(), request.errorCode(), history(agent, item.taskId()), null, null, null, null, null);
         });
     }
 
-    private record Request(Item item, String content, String artifactId, String errorCode) {
+    private record Request(Item item, String content, String artifactId, String errorCode, String result) {
     }
 
     private Request get(String agent, String id) {
-        return jdbc.query(SELECT + ", r.content, t.error_code, f.id AS artifact_id" + FROM + """
+        return jdbc.query(SELECT + ", r.content, CASE WHEN s.finished_at IS NOT NULL THEN s.error_code ELSE t.error_code END AS error_code,"
+            + " f.id AS artifact_id, r.execution_result" + FROM + """
+            LEFT JOIN task_step s ON s.approval_id=r.id
             LEFT JOIN task_artifact f ON f.approval_id=r.id
             WHERE t.agent_id=? AND r.id=? AND a.deleted_at IS NULL
             """, (rs, n) -> new Request(ITEM.mapRow(rs, n), rs.getString("content"), rs.getString("artifact_id"),
-                rs.getString("error_code")), agent, id).stream().findFirst()
+                rs.getString("error_code"), rs.getString("execution_result")), agent, id).stream().findFirst()
             .orElseThrow(() -> new ApiException(404, "APPROVAL_NOT_FOUND", "审批不存在或不属于当前角色"));
     }
 
@@ -174,13 +232,79 @@ public class ApprovalService {
         transactions.executeWithoutResult(tx -> create(task, 1, output));
     }
 
+    private static boolean projectAction(Item item) {
+        return Set.of("PROJECT_FILE", "PROJECT_FILE_BATCH", "PROJECT_COMMAND").contains(item.deliveryType());
+    }
+
+    private static boolean skillAction(Item item) {
+        return "SKILL_SCRIPT".equals(item.deliveryType()) || "SKILL_CHANGE".equals(item.deliveryType());
+    }
+
+    /** 同轮项目操作与技能操作共用唯一的审批版本和执行步骤。 */
+    public String requestSkill(Task task, Map<String,Object> proposal) {
+        String content = encode(proposal);
+        Proposal op = decode(content, Proposal.class);
+        if (!"TEXT".equals(task.deliveryType()) || "MONITOR".equals(task.sourceType())
+            || !Set.of("SKILL_CHANGE", "SKILL_SCRIPT").contains(op.kind())) {
+            throw conflict();
+        }
+        int version = jdbc.queryForObject("SELECT COALESCE(MAX(version),0)+1 FROM approval_request WHERE task_id=?",
+            Integer.class, task.id());
+        String id = create(task, version, content, op.kind(), (String) op.payload().get("name"));
+        skills.index(task, id, op);
+        steps.register(task.id(), version, id, op.kind());
+        return id;
+    }
+
+    private static String encode(Object value) {
+        try {
+            return JSON.writeValueAsString(value);
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("无法保存项目操作快照", e);
+        }
+    }
+
+    private static <T> T decode(String value, Class<T> type) {
+        try {
+            return JSON.readValue(value, type);
+        } catch (java.io.IOException e) {
+            SafeLog.error(LOG, "项目操作快照无法解析", e);
+            throw new ApiException(409, "APPROVAL_SCOPE_CHANGED", "项目操作快照损坏");
+        }
+    }
+
+    /** 只接收当前轮次产生的结构化提案，普通回复里的命令或代码块不会成为审批。 */
+    public String requestProject(Task task, ProjectOperation operation) {
+        if (!operation.projectId().equals(task.projectId()) || !"TEXT".equals(task.deliveryType())) {
+            throw conflict();
+        }
+        int version = jdbc.queryForObject("SELECT COALESCE(MAX(version),0)+1 FROM approval_request WHERE task_id=?",
+            Integer.class, task.id());
+        String label = switch (operation.action()) {
+            case "PROJECT_COMMAND" -> String.join(" ", operation.command().command().subList(0, 2));
+            case "PROJECT_FILE_BATCH" -> "修改 " + operation.fileCount() + " 个文件";
+            default -> operation.change().path();
+        };
+        String id = create(task, version, encode(operation), operation.action(), label);
+        steps.register(task.id(), version, id, operation.action());
+        if (operation.command() == null) {
+            changes.register(id, operation);
+            changed("project.changes.proposed", task, id, version, "PENDING");
+        }
+        return id;
+    }
+
     private String create(Task task, int version, String content) {
+        return create(task, version, content, task.deliveryType(), task.fileName());
+    }
+
+    private String create(Task task, int version, String content, String deliveryType, String fileName) {
         String id = UUID.randomUUID().toString();
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         jdbc.update("""
             INSERT INTO approval_request(id,task_id,version,status,delivery_type,file_name,content,size_bytes,sha256,created_at)
             VALUES (?,?,?,'PENDING',?,?,?,?,?,?)
-            """, id, task.id(), version, task.deliveryType(), task.fileName(), content, bytes.length,
+            """, id, task.id(), version, deliveryType, fileName, content, bytes.length,
             ArtifactService.digest(bytes), System.currentTimeMillis());
         audit(task.id(), id, "REQUEST", "PENDING");
         notifications.task(task.id(), "WAITING_APPROVAL", id, null);
@@ -196,6 +320,9 @@ public class ApprovalService {
             Request request = get(agent, id);
             Item item = request.item();
             checkVersion(item, scope.version());
+            if (projectAction(item) || skillAction(item)) {
+                throw new ApiException(409, "APPROVAL_SCOPE_CHANGED", "项目和技能操作变更须重新提交任务并审批");
+            }
             String content = scope.content() == null ? request.content() : scope.content();
             if (!StringUtils.hasText(content) || !StandardCharsets.UTF_8.newEncoder().canEncode(content)) {
                 throw new ApiException(400, "BAD_REQUEST", "文件内容须为有效的非空文本");
@@ -215,10 +342,25 @@ public class ApprovalService {
 
     /** 仅成功领取的一方执行一次。相同版本并发重复批准返回当前结果，不再次触碰文件。 */
     public Detail approve(String agent, String id, int version) {
+        return approve(agent, id, version, false);
+    }
+
+    public Detail approve(String agent, String id, int version, boolean autoContinue) {
+        return approve(agent, id, version, autoContinue, false);
+    }
+
+    public Detail approve(String agent, String id, int version, Boolean auto, boolean reviewed) {
         // 必须先独立提交领取事务。外层事务回滚无法撤销已经写出的文件。
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             throw new IllegalStateException("文件审批必须在外层事务之外调用");
         }
+        if (skillAction(get(agent, id).item())) {
+            requireReview(reviewed);
+            synchronized (skills.lock()) {
+                return approveSkill(agent, id, version, auto);
+            }
+        }
+        boolean autoContinue = Boolean.TRUE.equals(auto);
         Request claim = transactions.execute(tx -> {
             Request request = get(agent, id);
             Item item = request.item();
@@ -230,21 +372,188 @@ public class ApprovalService {
             if (bytes.length != item.sizeBytes() || !ArtifactService.digest(bytes).equals(item.sha256())) {
                 throw new ApiException(409, "APPROVAL_SCOPE_CHANGED", "审批内容校验失败，请重新核对范围");
             }
-            ArtifactService.validate(item.deliveryType(), item.fileName());
+            if (projectAction(item)) {
+                Task task = task(item.taskId());
+                ProjectOperation op = decode(request.content(), ProjectOperation.class);
+                if (!op.projectId().equals(task.projectId()) || !op.action().equals(item.deliveryType())
+                    || !"TEXT".equals(task.deliveryType())) {
+                    throw conflict();
+                }
+                steps.claim(task, version, id, op.action(), autoContinue);
+                if (op.command() != null) {
+                    executions.register(id, task.id(), op.command());
+                }
+                changed("task.step.started", task, id, version, "RUNNING");
+            } else {
+                if (autoContinue) {
+                    throw new ApiException(400, "BAD_REQUEST", "文件交付不支持继续项目任务");
+                }
+                ArtifactService.validate(item.deliveryType(), item.fileName());
+            }
             decide(item, "APPROVED", "APPROVE");
             requireChanged(jdbc.update("""
                 UPDATE task SET status='SAVING' WHERE id=? AND agent_id=? AND conversation_id=?
-                AND status='WAITING_APPROVAL' AND delivery_type=? AND file_name=?
+                AND status='WAITING_APPROVAL' AND delivery_type=? AND file_name IS ?
                 AND EXISTS (SELECT 1 FROM agent WHERE id=task.agent_id AND deleted_at IS NULL AND enabled=1)
                 AND EXISTS (SELECT 1 FROM conversation WHERE id=task.conversation_id AND archived_at IS NULL)
-                """, item.taskId(), agent, item.conversationId(), item.deliveryType(), item.fileName()));
+                """, item.taskId(), agent, item.conversationId(),
+                projectAction(item) ? "TEXT" : item.deliveryType(), projectAction(item) ? null : item.fileName()));
             emit("task.saving", task(item.taskId()));
             return request;
         });
         if (claim != null) {
-            save(claim);
+            if (projectAction(claim.item())) {
+                executeProject(claim);
+            } else {
+                save(claim);
+            }
         }
         return detail(agent, id);
+    }
+
+    private static void requireReview(boolean reviewed) {
+        if (!reviewed) {
+            throw new ApiException(403, "SKILL_ACTION_DENIED", "请使用支持技能审批的客户端核对本次申请");
+        }
+    }
+
+    /** 重放已批准的请求只读当前结果。核对在事务外进行，领取条件与拒绝、取消竞争。 */
+    private Detail approveSkill(String agent, String id, int version, Boolean auto) {
+        Request request = get(agent, id);
+        Item item = request.item();
+        checkVersion(item, version);
+        boolean script = "SKILL_SCRIPT".equals(item.deliveryType());
+        if (!script && auto != null) {
+            throw new ApiException(400, "BAD_REQUEST", "技能修改不支持继续参数");
+        }
+        if ("APPROVED".equals(item.status())) {
+            return detail(agent, id);
+        }
+        if (!"PENDING".equals(item.status()) || !"WAITING_APPROVAL".equals(item.taskStatus())) {
+            throw conflict();
+        }
+        Task task = task(item.taskId());
+        Proposal op;
+        try {
+            byte[] bytes = request.content().getBytes(StandardCharsets.UTF_8);
+            if (bytes.length != item.sizeBytes() || !ArtifactService.digest(bytes).equals(item.sha256())) {
+                throw conflict();
+            }
+            op = decode(request.content(), Proposal.class);
+            if (!item.deliveryType().equals(op.kind())) {
+                throw conflict();
+            }
+            skills.verify(task, id, op);
+        } catch (ApiException ex) {
+            SafeLog.error(LOG, "技能审批已失效 approvalId=" + id + " code=" + ex.code(), ex);
+            // 此事务必须先提交，否则 409 会把已失效步骤重新留在等待审批中。
+            transactions.executeWithoutResult(tx -> {
+                decide(item, "SUPERSEDED", "INVALIDATE");
+                requireChanged(jdbc.update("""
+                    UPDATE task SET status='FAILED',error_code='SKILL_APPROVAL_STALE',finished_at=?
+                    WHERE id=? AND status='WAITING_APPROVAL'
+                    """, System.currentTimeMillis(), task.id()));
+                saveSkillResult(item, new Result("FAILED", null, null, null, "SKILL_APPROVAL_STALE"));
+                steps.finishSkill(task.id(), id, "FAILED", "SKILL_APPROVAL_STALE", null, false);
+                changed("task.step.completed", task, id, version, "FAILED");
+                notifyResult(item, "FAILED", null);
+            });
+            publisher.publishEvent(new DeliveryFinished(agent, item.taskId()));
+            throw new ApiException(409, "SKILL_APPROVAL_STALE", "申请范围已失效，需重新申请", Map.of("reason", ex.code()));
+        }
+        boolean automatic = Boolean.TRUE.equals(auto);
+        String execution = transactions.execute(tx -> {
+            decide(item, "APPROVED", "APPROVE");
+            requireChanged(jdbc.update("""
+                UPDATE task SET status='SAVING' WHERE id=? AND agent_id=? AND conversation_id=?
+                AND status='WAITING_APPROVAL' AND delivery_type='TEXT'
+                AND EXISTS(SELECT 1 FROM agent WHERE id=task.agent_id AND enabled=1 AND deleted_at IS NULL)
+                AND EXISTS(SELECT 1 FROM conversation WHERE id=task.conversation_id AND archived_at IS NULL)
+                AND EXISTS(SELECT 1 FROM approval_request WHERE id=? AND sha256=? AND content=?)
+                """, task.id(), agent, task.conversationId(), id, item.sha256(), request.content()));
+            steps.claim(task, version, id, op.kind(), automatic);
+            String executionId = script ? skills.register(task, id, op) : null;
+            saveSkillResult(item, new Result("RUNNING", op.skillId(), op.version(), executionId, null));
+            changed("task.step.started", task, id, version, "RUNNING");
+            emit("task.saving", task(task.id()));
+            return executionId;
+        });
+        if (script) {
+            try {
+                skills.dispatch(task, id, op, outcome -> {
+                    Result result = new Result(outcome.status(), op.skillId(), op.version(), execution, outcome.errorCode());
+                    boolean resume = automatic && "COMPLETED".equals(result.status()) && skills.canContinue(task);
+                    finishSkill(item, result, outcome, resume);
+                });
+            } catch (RuntimeException ex) {
+                SafeLog.error(LOG, "技能脚本调度未确认 approvalId=" + id, ex);
+                var failure = new Outcome("PENDING_REVIEW", "SKILL_EXECUTION_UNCERTAIN", null, null);
+                finishSkill(item, new Result(failure.status(), op.skillId(), op.version(), execution,
+                    failure.errorCode()), failure, false);
+            }
+        } else {
+            Result result;
+            try {
+                result = skills.save(task, op);
+            } catch (RuntimeException ex) {
+                SafeLog.error(LOG, "建议保存失败 approvalId=" + id, ex);
+                String code = ex instanceof ApiException known ? known.code() : "SKILL_WRITE_UNCERTAIN";
+                boolean uncertain = code.endsWith("_UNCERTAIN") || "SKILL_STORAGE_UNAVAILABLE".equals(code);
+                result = new Result(uncertain ? "PENDING_REVIEW" : "FAILED", op.skillId(), op.version(), null, code);
+            }
+            finishSkill(item, result, null, false);
+        }
+        return detail(agent, id);
+    }
+
+    private void saveSkillResult(Item item, Result result) {
+        requireChanged(jdbc.update("UPDATE approval_request SET execution_result=? WHERE id=?", encode(result), item.id()));
+        if (result.skillId() != null && "COMPLETED".equals(result.status()) && "SKILL_CHANGE".equals(item.deliveryType())) {
+            jdbc.update("UPDATE skill_approval SET skill_id=?,skill_version=? WHERE approval_id=?",
+                result.skillId(), result.version(), item.id());
+        }
+    }
+
+    /** 执行结果、步骤和用户可见通知同事务提交。重启时绝不重复运行脚本或写回来源。 */
+    private void finishSkill(Item item, Result result, Outcome outcome, boolean automatic) {
+        transactions.executeWithoutResult(tx -> {
+            requireChanged(jdbc.update("""
+                UPDATE task SET status=?,error_code=?,finished_at=? WHERE id=? AND agent_id=? AND status='SAVING'
+                """, result.status(), result.errorCode(), System.currentTimeMillis(), item.taskId(), item.agentId()));
+            if (outcome != null) {
+                skills.finish(item.id(), outcome);
+            }
+            saveSkillResult(item, result);
+            boolean continued = steps.finishSkill(item.taskId(), item.id(), result.status(), result.errorCode(), outcome, automatic);
+            changed("task.step.completed", task(item.taskId()), item.id(), item.version(), result.status());
+            audit(item.taskId(), item.id(), item.deliveryType(),
+                result.errorCode() == null ? result.status() : result.errorCode());
+            if (!continued) {
+                notifyResult(item, result.status(), null);
+            }
+        });
+        publisher.publishEvent(new DeliveryFinished(item.agentId(), item.taskId()));
+    }
+
+    /** 领取事务已提交。崩溃或超时不能重放可能已生效的操作。 */
+    private void executeProject(Request request) {
+        Item item = request.item();
+        ProjectOperation op = decode(request.content(), ProjectOperation.class);
+        if (op.command() != null) {
+            executions.dispatch(item.agentId(), item.id(), op.command(),
+                outcome -> finish(item, outcome.status(), outcome.code(), op.action(), outcome.result()));
+            return;
+        }
+        String code = null;
+        String status = "COMPLETED";
+        try {
+            changes.apply(item.id(), op);
+        } catch (RuntimeException ex) {
+            code = ex instanceof ApiException known ? known.code() : "OPERATION_UNCERTAIN";
+            status = code.endsWith("_UNCERTAIN") ? "PENDING_REVIEW" : "FAILED";
+            SafeLog.error(LOG, "项目操作失败 taskId=" + item.taskId() + " approvalId=" + item.id(), ex);
+        }
+        finish(item, status, code, op.action(), null);
     }
 
     private void save(Request request) {
@@ -258,29 +567,92 @@ public class ApprovalService {
             status = "WRITE_UNCERTAIN".equals(code) ? "PENDING_REVIEW" : "FAILED";
             SafeLog.error(LOG, "审批后保存异常 taskId=" + item.taskId() + " approvalId=" + item.id(), failure);
         }
-        finish(item, status, code, "SAVE");
+        finish(item, status, code, "SAVE", null);
+    }
+
+    /** 一次性核对原服务已领取的全部技能操作。待批准不变，已开始的副作用禁止自动重试。 */
+    private void recoverSkills() {
+        skills.recover();
+        var ids = jdbc.queryForList("""
+            SELECT s.approval_id FROM task t JOIN task_step s ON s.task_id=t.id
+            JOIN approval_request a ON a.id=s.approval_id AND a.task_id=t.id
+            WHERE t.status='SAVING' AND s.status='RUNNING' AND a.status='APPROVED'
+              AND s.kind IN ('SKILL_SCRIPT','SKILL_CHANGE')
+            """, String.class);
+        if (ids.isEmpty()) {
+            return;
+        }
+        String approvals = encode(ids);
+        long now = System.currentTimeMillis();
+        jdbc.update("""
+            UPDATE task_step SET status='PENDING_REVIEW',error_code='SERVICE_RESTART',finished_at=?,
+                summary='技能操作期间服务中断，请核对结果' WHERE approval_id IN (SELECT value FROM json_each(?))
+            """, now, approvals);
+        jdbc.update("""
+            UPDATE approval_request SET execution_result=json_set(execution_result,
+                '$.status','PENDING_REVIEW','$.errorCode','SERVICE_RESTART') WHERE id IN (SELECT value FROM json_each(?))
+            """, approvals);
+        jdbc.update("""
+            UPDATE task SET status='PENDING_REVIEW',error_code='SERVICE_RESTART',finished_at=?
+            WHERE id IN (SELECT task_id FROM task_step WHERE approval_id IN (SELECT value FROM json_each(?)))
+            """, now, approvals);
+        jdbc.update("""
+            UPDATE conversation SET updated_at=? WHERE id IN (SELECT t.conversation_id FROM task t JOIN task_step s
+                ON t.id=s.task_id WHERE s.approval_id IN (SELECT value FROM json_each(?)))
+            """, now, approvals);
+        jdbc.update("""
+            INSERT INTO operation_log(task_id,approval_id,action,result,created_at)
+            SELECT task_id,approval_id,'RECOVER','SERVICE_RESTART',? FROM task_step
+            WHERE approval_id IN (SELECT value FROM json_each(?))
+            """, now, approvals);
+        notifications.reviews(approvals);
+        LOG.warn("服务中断的技能审批已转人工核对 count={}", ids.size());
     }
 
     /** 服务中断时可能已经写入文件，只核对结果，不自动重写。 */
     public void recover() {
+        if (skills != null) {
+            transactions.executeWithoutResult(tx -> recoverSkills());
+        }
         List<Item> pending = jdbc.query(SELECT + FROM + """
             WHERE a.deleted_at IS NULL AND t.status='SAVING' AND r.status='APPROVED'
+              AND r.version=(SELECT MAX(version) FROM approval_request WHERE task_id=t.id)
             """, ITEM);
         for (Item item : pending) {
-            boolean saved = artifacts.matches(item.agentId(), item.taskId(), item.fileName(), item.sizeBytes(), item.sha256());
-            finish(item, saved ? "COMPLETED" : "PENDING_REVIEW", saved ? null : "SERVICE_RESTART", "RECOVER");
+            if (skillAction(item)) {
+                throw new IllegalStateException("发现无法关联执行步骤的技能审批，已停止恢复");
+            }
+            if (projectAction(item) && !"PROJECT_COMMAND".equals(item.deliveryType())) {
+                changes.recover(item.id());
+            }
+            boolean saved = !projectAction(item) && artifacts.matches(item.agentId(), item.taskId(), item.fileName(), item.sizeBytes(), item.sha256());
+            finish(item, saved ? "COMPLETED" : "PENDING_REVIEW", saved ? null : "SERVICE_RESTART", "RECOVER", null);
         }
     }
 
     /** 产物、终态和站内提醒必须同时存在，核对不确定时不生成可下载记录。 */
-    private void finish(Item item, String status, String code, String action) {
+    private void finish(Item item, String status, String code, String action, ProjectCommands.Result result) {
         transactions.executeWithoutResult(tx -> {
             long now = System.currentTimeMillis();
             requireChanged(jdbc.update("""
                 UPDATE task SET status=?,error_code=?,finished_at=? WHERE id=? AND agent_id=? AND status='SAVING'
                 """, status, code, now, item.taskId(), item.agentId()));
+            boolean continued = false;
             String artifactId = null;
-            if ("COMPLETED".equals(status)) {
+            if (projectAction(item)) {
+                if ("PROJECT_COMMAND".equals(item.deliveryType())) {
+                    executions.finish(item.id(), status, code, result);
+                } else if ("COMPLETED".equals(status)) {
+                    changed("project.changes.applied", task(item.taskId()), item.id(), item.version(), status);
+                }
+                continued = steps.finish(item.taskId(), item.id(), status, code, result);
+                changed("task.step.completed", task(item.taskId()), item.id(), item.version(), status);
+                if (result != null) {
+                    requireChanged(jdbc.update("UPDATE approval_request SET execution_result=? WHERE id=?", encode(result), item.id()));
+                }
+                emit("project.operation.finished", Map.of("agentId", item.agentId(), "taskId", item.taskId(),
+                    "approvalId", item.id(), "status", status));
+            } else if ("COMPLETED".equals(status)) {
                 artifactId = UUID.randomUUID().toString();
                 jdbc.update("""
                     INSERT INTO task_artifact(id,task_id,approval_id,file_name,size_bytes,sha256,created_at)
@@ -290,7 +662,9 @@ public class ApprovalService {
                     "taskId", item.taskId(), "artifactId", artifactId));
             }
             audit(item.taskId(), item.id(), action, code == null ? status : code);
-            notifyResult(item, status, artifactId);
+            if (!continued) {
+                notifyResult(item, status, artifactId);
+            }
         });
         if (!"RECOVER".equals(action)) {
             publisher.publishEvent(new DeliveryFinished(item.agentId(), item.taskId()));
@@ -298,8 +672,15 @@ public class ApprovalService {
     }
 
     public Detail reject(String agent, String id, int version) {
+        return reject(agent, id, version, false);
+    }
+
+    public Detail reject(String agent, String id, int version, boolean reviewed) {
         boolean rejected = Boolean.TRUE.equals(transactions.execute(tx -> {
             Item item = get(agent, id).item();
+            if (skillAction(item)) {
+                requireReview(reviewed);
+            }
             checkVersion(item, version);
             if ("REJECTED".equals(item.status())) {
                 return false;
@@ -327,6 +708,19 @@ public class ApprovalService {
 
     private void close(Item item, String status, String action, String code) {
         decide(item, status, action);
+        if (skillAction(item)) {
+            var op = decode(get(item.agentId(), item.id()).content(), Proposal.class);
+            saveSkillResult(item, new Result(status, op.skillId(), op.version(), null, code));
+            steps.finishSkill(item.taskId(), item.id(), status, code, null, false);
+            changed("task.step.completed", task(item.taskId()), item.id(), item.version(), status);
+        }
+        if (projectAction(item)) {
+            if (!"PROJECT_COMMAND".equals(item.deliveryType())) {
+                changes.cancel(item.id());
+            }
+            steps.finish(item.taskId(), item.id(), status, code, null);
+            changed("task.step.completed", task(item.taskId()), item.id(), item.version(), status);
+        }
         requireChanged(jdbc.update("""
             UPDATE task SET status='CANCELLED',error_code=?,finished_at=?
             WHERE id=? AND agent_id=? AND status='WAITING_APPROVAL'

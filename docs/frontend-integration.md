@@ -1,10 +1,11 @@
-# 个人多智能体管理平台 · P4 前端接入指南
+# 个人多智能体管理平台 · P5 前端接入指南
 
-供独立前端项目开发、联调和验收使用。本文覆盖 **P0 至 P4 的全部 80 个 HTTP 接口**，包括浏览器授权回调和 SSE 连接，并列出 33 种具名 SSE 事件。后端运行在用户的 Windows 电脑上，默认地址为 `http://127.0.0.1:17860`。
+供独立前端项目开发、联调和验收使用。本文覆盖 **P0 至 P5 的全部 95 个 HTTP 接口**，包括浏览器授权回调和 SSE 连接，并列出 37 种具名 SSE 事件。后端运行在用户的 Windows 电脑上，默认地址为 `http://127.0.0.1:17860`。
 
 | 要实现的功能 | 阅读位置 |
 |---|---|
 | 连通后端，跑通第一条对话 | [本机连接与请求头](#connection) · [最短联调流程](#quickstart) · [账号授权](#auth) |
+| 选择项目、配置模型和推理强度 | [本机项目](#projects) · [模型与推理强度](#models) · [项目审批](#project-approvals) |
 | 切换角色、维护记忆、查看历史 | [角色与记忆](#agents) · [会话和消息](#conversations) |
 | 发送、追加、中断、排队、恢复和核对 | [任务与按钮状态](#tasks) · [任务中心和排队原因](#center) |
 | 生成文件、预览、改版、批准并下载 | [交付方式](#delivery) · [审批中心](#approvals) · [产物与下载](#artifacts) |
@@ -14,17 +15,19 @@
 | 复盘任务，在本角色的新会话中继续 | [长期经验](#experiences) · [结构化进度](#checkpoints) · [续接预览与确认](#continuations) · [续接记录](#continuation-history) |
 | 同步页面、处理异常并验收 | [SSE 与重连](#events) · [错误处理](#errors) · [联调清单](#checklist) |
 
-### 已有 P0～P3 前端如何升级
+### 已有 P0～P4 前端如何升级
 
 - **保留原对话流程。** 继续用 `writer`、`designer` 或自建角色 ID。只传 `{"input":"给出两条标题。"}` 仍是纯文本任务。P0、P1 旧任务按 `TEXT` 展示，旧记录的 `modelFinishedAt` 可能为空，已完成的旧任务不补发通知。
 - **先更新共用状态。** 即使当前页面只发文本，也可能遇到同角色的文件交付。角色筛选增至 7 种状态，任务筛选增至 10 种。`WAITING_APPROVAL`、`SAVING` 会出现在角色、任务、会话摘要和排队原因中。不能只按 `RUNNING` 判断角色能否停用。
 - **再接文件和消息。** P2 新增 6 个审批接口、3 个产物接口、6 个消息及设置接口。任务详情和完整结果返回 `approvalId`、`artifactId`。审批数量、任务数量和未读数量分别查各自的统计接口。
 - **接入 P3 新模块。** 新增 9 个规则与采集接口、4 个监控事件接口、3 个策略建议接口和 5 个角色交接接口。原任务新增 `sourceType`、`sourceId`。原通知新增 7 种类型和 4 个关联 ID。原角色删除预览新增 `monitorRuleCount`。已有页面需要兼容这些字段和枚举，原 49 个接口继续可用。
 - **从 P3 升级到 P4。** 增加 5 个经验接口、2 个结构化进度接口、3 个同角色续接接口和 3 种 SSE 事件。保留原 `/progress` 文字进度和 `/resume` 恢复排队。任务来源 `USER` 的 `sourceId` 现在可能有值。角色删除预览新增经验、结构化进度及续接数量。
+- **从 P4 升级到 P5。** 新增 6 个项目接口、3 个模型目录及验证接口、6 个默认设置接口和 4 种 SSE 事件。原会话仍未绑定项目。上线前先确认目标后端已支持 P5，旧实例不显示新操作入口。接入时先按所选模型核对验证状态，再把项目和模型设置接入会话，最后分开处理项目操作与平台产物审批。
 
 | 页面操作 | 实际改变 | 成功依据 |
 |---|---|---|
-| 批准保存 | 授权后端保存用户刚预览的那个版本 | 审批 `APPROVED` 表示已授权。任务 `COMPLETED` 且有 `artifactId` 才表示保存已核验 |
+| 批准项目操作 | 只同意预览中的单个文件变更或一条命令 | 追踪 `taskStatus`、`errorCode` 和命令的 `executionResult`。项目操作不产生可下载产物 |
+| 批准保存平台产物 | 授权后端保存用户刚预览的那个版本 | 审批 `APPROVED` 表示已授权。任务 `COMPLETED` 且有 `artifactId` 才表示保存已核验 |
 | 人工核对 | 给 `PENDING_REVIEW` 任务补记结论 | 查看 `reviewResult` 和 `reviewedAt`。核对不会创建文件或再次调用模型 |
 | 标记已读 | 改变站内通知的已读状态 | 查看通知 `read`、`readAt`。审批和任务状态不变 |
 | 手动分析 | 为当前异常申请一次分析，可能复用已有申请 | 返回 `PENDING` 时等待建议变化。只有仍与当前异常匹配的 `VALID` 建议可作为当前提示 |
@@ -55,17 +58,17 @@
 
 | 请求范围 | 必须携带的业务请求头 |
 |---|---|
-| `/api/conversations/{conversationId}/…` | `X-Agent-Id: 当前会话所属角色 ID`，包含读取消息和提交任务 |
+| `/api/conversations/{conversationId}/…` | `X-Agent-Id: 当前会话所属角色 ID`，包含读取消息、提交任务与读写会话模型设置 |
 | `/api/tasks/{taskId}` 及它的所有子路径 | `X-Agent-Id: 当前任务所属角色 ID`，从任务列表进入时取该行的 `agentId`。包括经验详情与写入、进度、续接、交接和任务产物 |
 | `/api/approvals/{approvalId}`、`/api/artifacts/{artifactId}` 及各自子路径 | `X-Agent-Id` 取该申请或产物的 `agentId`。任务产物列表也按任务归属传头 |
 | `DELETE /api/agents/{agentId}` | `X-Deletion-Token: 本次预览返回的 deletionToken` |
 | `POST /api/monitor-rules`、`/api/monitor-rules/{ruleId}`、`/api/monitor-events/{eventId}`、`/api/monitor-advices/{adviceId}` 及其子路径 | `X-Agent-Id` 取规则所属角色。包含样本上报、规则事件查询和手动分析 |
 | `GET /api/handoffs/{handoffId}` | `X-Agent-Id` 可为仍可见的来源或目标角色。交接预览、确认走源任务路径，用源角色头 |
-| 其他角色路径、账号、各模块全局列表及统计、通知及设置、SSE | 无需以上业务头。`/statistics` 是固定路径，不能当作资源 ID。角色筛选通常使用查询参数 `agentId`，交接列表用 `sourceAgentId` 和 `targetAgentId` |
+| 项目路径、模型目录及验证、平台及角色模型设置、其他角色路径、账号、各模块全局列表及统计、通知及设置、SSE | 无需以上业务头。`/statistics` 是固定路径，不能当作资源 ID。角色筛选通常使用查询参数 `agentId`，交接列表用 `sourceAgentId` 和 `targetAgentId` |
 
 - 有正文时使用 `Content-Type: application/json` 和 UTF-8 JSON。标为“无”的操作不发送请求体。字符串长度按 Java UTF-16 代码单元计。
-- 常规成功响应为 HTTP 200，直接读取对象或数组，无统一 `data` 包装。删除角色、记忆、监控规则或经验成功均为 **204 空响应**，跳过 JSON 解析。文件下载成功读取二进制，失败读取错误 JSON。回调和 SSE 单独处理。
-- 路径中花括号代表实际返回的 ID。角色、会话、任务、消息、记忆、审批、产物、通知、操作记录、监控规则、异常周期、事件、建议、交接、经验和续接的 ID 都按字符串保存。消息 ID 和操作记录 ID 即使全是数字，也不要转换成 JavaScript Number。
+- 常规成功响应为 HTTP 200，直接读取对象或数组，无统一 `data` 包装。移除项目、删除角色、记忆、监控规则或经验成功均为 **204 空响应**，跳过 JSON 解析。文件下载成功读取二进制，失败读取错误 JSON。回调和 SSE 单独处理。
+- 路径中花括号代表实际返回的 ID。项目、角色、会话、任务、消息、记忆、审批、产物、通知、操作记录、监控规则、异常周期、事件、建议、交接、经验和续接的 ID 都按字符串保存。消息 ID 和操作记录 ID 即使全是数字，也不要转换成 JavaScript Number。
 - 时间戳为 Unix 毫秒，耗时为毫秒，未发生的时间可能为 `null`。授权入口的 `expiresInSeconds` 单位为秒，删除预览的 `expiresAt` 则是绝对毫秒时间戳。
 - 用户草稿按角色和会话分别保存。切换角色后丢弃不属于当前视图的旧请求结果，或只写回原资源缓存。不要把授权链接、回调参数或删除令牌写入浏览器持久存储、埋点和日志。
 
@@ -80,7 +83,7 @@
 | 2 | 并行查询 `GET /api/auth/status`、`GET /api/agents` | 根据 `status` 展示账号操作。选中角色后保留它的 `id`。导航栏可并行取 `GET /api/approvals/statistics` 的 `pending` 和 `GET /api/notifications/statistics` 的 `unread` |
 | 3 | `GET /api/agents/writer/conversations` | 已有会话可直接选用。新会话用 `POST /api/agents/writer/conversations` 发送 `{"title":"第一章大纲"}`，取返回的 `id` |
 | 4 | `GET /api/conversations/{conversationId}/messages?limit=50&afterId=0` | 此步起带 `X-Agent-Id: writer`。按消息 ID 建立历史记录，记住提交前的最后一个游标 |
-| 5 | 确认授权 `READY`、角色启用、会话未归档后，只提交一次下方请求 | 消耗真实套餐用量。用返回的 `id` 关联本次任务，先显示“已入队” |
+| 5 | 确认授权 `READY`、[所选模型](#models) 已验证、角色启用、会话未归档后，只提交一次下方请求 | 消耗真实套餐用量。用返回的 `id` 关联本次任务，先显示“已入队” |
 | 6 | 接收 `task.started`、`message.delta` 等事件 | 按角色、会话、任务分开显示。若事件已到，保留较新的状态 |
 | 7 | 结束事件到达后，查询 `GET /api/tasks/{taskId}/result`，并从第 4 步的游标补读消息 | 用持久化结果替换临时输出，刷新会话摘要与任务列表。任务结果看 `task.status` |
 
@@ -117,7 +120,13 @@ X-Agent-Id: writer
   "fileName": null,
   "modelFinishedAt": null,
   "sourceType": "USER",
-  "sourceId": null
+  "sourceId": null,
+  "projectId": null,
+  "projectName": null,
+  "model": "model-a",
+  "reasoningEffort": "medium",
+  "modelSource": "PLATFORM",
+  "reasoningEffortSource": "MODEL_DEFAULT"
 }
 ```
 
@@ -144,7 +153,7 @@ X-Agent-Id: writer
 | GET | `/api/auth/status` | 无 | `status`、`loggedIn`、`planAuthorized`、`modelVerified` |
 | POST | `/api/auth/login` | 无 | `authorizationUrl`、`expiresInSeconds`，当前为 600 秒 |
 | GET | `/auth/callback` | 授权方重定向，前端不主动请求 | 成功返回 303，浏览器跳到后端 `/api/auth/status` |
-| POST | `/api/auth/verify` | 无 | 真实推理校验通过后返回完整授权状态，占一个执行名额 |
+| POST | `/api/auth/verify` | 无 | 验证平台默认模型，校验通过后返回授权状态，占一个执行名额 |
 | POST | `/api/auth/logout` | 无 | `status` 和 `revocation`，随后重查完整授权状态与任务队列 |
 
 ### 用户点击“连接 ChatGPT”后
@@ -159,7 +168,7 @@ X-Agent-Id: writer
 | `NOT_LOGGED_IN` | 未登录，显示“连接 ChatGPT” |
 | `PLAN_DENIED` | 未取得套餐权限，保留输入并引导重新授权 |
 | `UNVERIFIED` | 已授权，显示“验证模型”。此时不允许发送任务 |
-| `READY` | 可以发起推理，仍需检查角色及会话状态 |
+| `READY` | 至少一个模型已验证。提交前按 `GET /api/models` 的 `model` 匹配目标模型并核对 `verified`，仍需检查角色及会话状态 |
 | `AUTH_EXPIRED` | 授权已失效，刷新状态后引导重新授权 |
 | `USAGE_LIMIT` | 额度不足，保留草稿及等待任务，待额度恢复后验证模型 |
 
@@ -169,9 +178,139 @@ X-Agent-Id: writer
 {"loggedIn":true,"modelVerified":false,"status":"UNVERIFIED","planAuthorized":true}
 ```
 
-角色管理、长期记忆和历史查询在未登录时也可使用。主动退出会停止旧进程并取消所有排队任务，包括重启暂停的任务，确认退出前应提示影响。主动退出后待审批的文件申请仍保留，后端不会自动批准。查询审批、确认本地保存和下载已有产物均不需要重新调用模型。直接重新授权同一账号会停止旧进程并保留队列，待验证成功后继续调度。`revocation` 可为 `CONFIRMED`、`UNCONFIRMED`、`NOT_REQUIRED`，远端撤销未确认时应如实提示。
+角色管理、长期记忆和历史查询在未登录时也可使用。主动退出会停止旧进程并取消所有排队任务，包括重启暂停的任务，确认退出前应提示影响。主动退出后待审批的文件或命令申请仍保留，后端不会自动批准。查询审批、确认本地保存和下载已有产物均不需要重新调用模型。直接重新授权同一账号会停止旧进程并保留队列，待验证成功后继续调度。`revocation` 可为 `CONFIRMED`、`UNCONFIRMED`、`NOT_REQUIRED`，远端撤销未确认时应如实提示。
 
 本地数值检测、断流检查与基础告警不依赖模型登录。授权不可用时，策略建议可能为 `SKIPPED`。用户处理授权问题后先核对事件是否仍有效，再决定是否手动分析。经验和进度管理、交接与续接预览不消耗模型用量。首次确认交接或续接需要模型可用。
+
+<a id="projects"></a>
+### 3.1 选择本机项目
+
+项目选择器提供“无项目”和已登记项目。第一次添加项目时，请提示用户：绑定后，模型可以按需读取允许访问的代码，读取到的内容可能发送给当前授权模型。后端不会自动发送整个目录。修改文件、执行命令均需[单独审批](#project-approvals)。绝对路径、文件正文和命令输出不应进入前端埋点或错误上报。
+
+| 方法 | 路径 | 请求 | 成功结果 |
+|---|---|---|---|
+| GET | `/api/projects` | 无 | 项目数组，最近使用的排在前面 |
+| POST | `/api/projects` | `{"name":"示例服务","rootPath":"D:\\Work\\demo"}` | 创建的项目对象 |
+| GET | `/api/projects/{projectId}` | 无 | 包含当前可用状态的项目对象 |
+| PUT | `/api/projects/{projectId}` | `{"name":"订单示例"}` | 只修改显示名称，原项目 ID 和目录不变 |
+| DELETE | `/api/projects/{projectId}` | 无 | 204，解除关联，保留本机源文件 |
+| GET | `/api/projects/{projectId}/files` | 可选查询 `path=src%2Fmain` | 该层可见目录及文件，省略路径或传 `.` 从根目录开始 |
+
+**添加与展示。** 名称必填、非空白、最多 120 个字符。`rootPath` 必填、最多 2048 个字符，填写后端所在 Windows 电脑上已存在的可读绝对目录。普通网页可提供路径输入框，不能用文件名、浏览器的文件句柄或 `fakepath` 代替绝对目录。拒绝盘符根目录、网络路径、链接重定向、平台数据目录及过大的授权范围。项目对象示例如下。
+
+```json
+{
+  "id": "614d0091-cb72-46f0-879c-9cdfc3439ddd",
+  "name": "示例服务",
+  "rootPath": "D:\\Work\\demo",
+  "available": true,
+  "createdAt": 1798000000000,
+  "updatedAt": 1798000000000,
+  "lastUsedAt": null
+}
+```
+
+`available=false` 时，仍可改名、移除、查看历史。禁用新绑定和项目操作，提示检查原目录是否被移动、替换或失去访问权限。不能静默切到另一个目录。相同路径下重新创建的目录也要重新登记，并用新的项目 ID 新建会话。存在排队、运行、中断中、待审批、执行中或待人工核对的任务时，移除会返回 `ACTIVE_TASKS`。
+
+**目录浏览。** 上述 `path` 使用相对路径，最多 1024 个字符。下一层直接取行的 `path`，用 `URLSearchParams` 编码一次。响应中的 `sizeBytes` 为字节数，目录返回 0。单次最多返回 200 项，`truncated=true` 时提示“仅展示部分条目”，不要显示错误的总数。
+
+```json
+{
+  "items": [
+    {"path":"src/main/java","directory":true,"sizeBytes":0},
+    {"path":"src/main/README.md","directory":false,"sizeBytes":342}
+  ],
+  "truncated":false
+}
+```
+
+前端目录接口只列条目。模型可在项目会话中按文件名检索或读取不超过 128 KiB 的 UTF-8 文本。越界路径、链接、部分构建目录及常见密钥、凭据文件会被拦截。列表可见不代表内容一定可读。
+
+**绑定与切换。** 选中项目后，先用 `GET /api/agents/{agentId}/conversations?projectId=614d0091-cb72-46f0-879c-9cdfc3439ddd` 筛选会话。省略 `projectId` 会返回该角色在当前归档筛选下的全部会话。“无项目”视图按 `projectId == null` 过滤时，要考虑历史会话分页。
+
+向 `POST /api/agents/{agentId}/conversations` 发送以下请求。只需绑定项目时省略模型和强度。新建无项目会话则省略 `projectId` 或传 `null`。`projectId` 最多 64 个字符。
+
+```json
+{
+  "title": "检查启动逻辑",
+  "projectId": "614d0091-cb72-46f0-879c-9cdfc3439ddd",
+  "model": "model-a",
+  "reasoningEffort": "medium"
+}
+```
+
+创建与列表返回 `projectId` 和 `projectName`，未绑定时均为 `null`。项目归属由会话固定。切到另一项目时，打开该项目的已有会话或创建新会话，不能改绑旧线程。向任务接口提交时不再附加项目 ID 或绝对目录。草稿、消息和任务按角色及会话分别缓存。角色通用记忆仍按角色共享，普通经验按项目限定。交接、同角色续接和监控任务使用目标角色默认设置，不会自动获得源项目文件访问权。
+
+<a id="models"></a>
+### 3.2 模型选择与推理强度
+
+示例中的 `model-a` 和强度仅用来说明字段。`model` 最多 128 个字符，`reasoningEffort` 最多 32 个字符。界面始终读取当前目录，选择值使用 `model`，显示文字使用 `displayName`。不要把目录条目的 `id` 或显示名发送为模型标识。
+
+| 方法 | 路径 | 请求 | 成功结果 |
+|---|---|---|---|
+| GET | `/api/models` | 无 | 模型数组，含各自的推理强度及验证状态 |
+| POST | `/api/models/refresh` | 无 | 重新读取目录并返回数组，不逐个发起推理 |
+| POST | `/api/models/verify` | `{"model":"model-a","reasoningEffort":"medium"}` | 对指定模型发起一次实际验证，强度可省略 |
+| GET | `/api/model-settings` | 无 | 平台设置 |
+| PUT | `/api/model-settings` | 两个可选设置字段 | 替换平台设置 |
+| GET | `/api/agents/{agentId}/model-settings` | 无 | 角色设置 |
+| PUT | `/api/agents/{agentId}/model-settings` | 两个可选设置字段 | 替换角色设置 |
+| GET | `/api/conversations/{conversationId}/model-settings` | `X-Agent-Id` | 会话设置 |
+| PUT | `/api/conversations/{conversationId}/model-settings` | `X-Agent-Id` 和两个可选设置字段 | 替换会话设置，归档会话只读 |
+
+**第一步，填充联动选项。** 登录且取得套餐授权后查询目录。列表中的 `isDefault` 是客户端默认标识。当前会话实际使用哪个模型应查设置的 `effective`。目录响应示例如下。
+
+```json
+[
+  {
+    "id": "catalog-item-a",
+    "model": "model-a",
+    "displayName": "示例模型 A",
+    "description": "示例",
+    "isDefault": true,
+    "supportedReasoningEfforts": [
+      {"reasoningEffort":"medium","description":"常规分析"},
+      {"reasoningEffort":"high","description":"深入分析"}
+    ],
+    "defaultReasoningEffort": "medium",
+    "inputModalities": ["text"],
+    "verified": false
+  }
+]
+```
+
+切换模型时重新生成强度选项。读取 `supportedReasoningEfforts[].reasoningEffort` 和 `description`，并标注 `defaultReasoningEffort`。新模型不支持原选择时清除旧值，显示新模型默认强度，或让用户重新选择。`inputModalities` 仅描述目录能力，当前任务接口仍提交文本。
+
+**第二步，验证所选模型。** 目录可见只说明有候选项。`verified=false` 时保留草稿并提供验证按钮。验证消耗套餐用量，成功后重查目录，失败时展示错误并保留选择。验证模型 B 不会替换模型 A 的成功记录。只改变合法强度无需重复验证。账号授权或额度变化后重新查询状态及模型列表。不要用 `modelVerified` 推断所有模型都可用。下方是指定模型验证成功的示例。
+
+```json
+{"loggedIn":true,"planAuthorized":true,"status":"READY","modelVerified":true,"model":"model-a","reasoningEffort":"medium","verified":true}
+```
+
+**第三步，区分默认设置与临时覆盖。** 每个 PUT 都替换当前层。可传 `{"model":"model-a","reasoningEffort":"high"}`。省略字段或传 `null` 会清除该字段在当前层的覆盖值。`{}` 清空当前层。只想改变一个选项且保留另一个选项时，连同本层另一个原始值一起提交。切勿把 `effective` 展开回填，否则会把继承值固化到当前层。
+
+```json
+{
+  "model": null,
+  "reasoningEffort": "high",
+  "effective": {
+    "model": "model-a",
+    "reasoningEffort": "high",
+    "modelSource": "AGENT",
+    "reasoningEffortSource": "CONVERSATION"
+  }
+}
+```
+
+此例中，会话沿用角色模型，单独设定强度。读取和保存都返回本层原始字段与 `effective`。模型优先级为本次任务 `TASK`、会话 `CONVERSATION`、角色 `AGENT`、平台 `PLATFORM`。平台如未覆盖，先使用后端启动配置，再使用目录默认模型。同一模型下，强度按层继承。切换到不同模型后不继承上一模型的强度，未明确选择时采用新模型默认值，来源为 `MODEL_DEFAULT`。更改上层设置后，重新查询当前角色及会话的有效值。
+
+**第四步，发送任务。** 只想本次使用高强度时，向 `POST /api/conversations/{conversationId}/tasks` 发送下方正文并带 `X-Agent-Id`。也可只传 `reasoningEffort` 沿用当前模型。下一条任务省略这两个字段即可恢复既有设置，无需调用 PUT。
+
+```json
+{"input":"阅读启动入口，列出初始化顺序。","deliveryType":"TEXT","model":"model-a","reasoningEffort":"high"}
+```
+
+任务快照、列表行、详情和完整结果的 `task` 都包含 `projectId`、`projectName`、`model`、`reasoningEffort`、`modelSource`、`reasoningEffortSource`。它们反映任务提交时的配置，排队期间再改默认值也不改旧任务。追加指令没有模型或强度参数。历史任务可能缺少这些值，显示“未记录”，不要用当前设置补写。对升级前已暂停且未记录模型的排队项，用户手动恢复时后端才首次按当前设置选择并核对模型，恢复后重新查询详情。示例模型和强度需替换为目标实例目录中的真实组合。
 
 <a id="agents"></a>
 ## 4. 角色与长期记忆
@@ -193,7 +332,7 @@ X-Agent-Id: writer
 
 - `name` 必填非空白，最多 64。`prompt` 必填非空白，最多 8000。`description` 最多 512。创建时可省略描述和启用状态，默认空串和 `true`。编辑时三个文本字段都要传，启停单独调用。
 - `keyword` 最多 512，按名称或描述包含匹配，忽略大小写。`enabled` 为布尔值，未选时省略。`status` 单选 `IDLE`、`QUEUED`、`RUNNING`、`INTERRUPTING`、`WAITING_APPROVAL`、`SAVING`、`DISABLED`。停用时固定为 `DISABLED`。有后续排队任务时，优先显示当前正在执行、中断、等待审批或保存的任务状态。
-- 停用角色仍可查历史、改资料，不可创建会话或提交任务。停用或删除会检查该角色全部会话中的活动任务。`QUEUED`（含重启暂停）、`RUNNING`、`INTERRUPTING`、`WAITING_APPROVAL`、`SAVING` 都会阻止操作。`PENDING_REVIEW` 不属于活动任务。
+- 停用角色仍可查历史、改资料，不可创建会话或提交任务。停用或删除会检查该角色全部会话中的活动任务。`QUEUED`（含重启暂停）、`RUNNING`、`INTERRUPTING`、`WAITING_APPROVAL`、`SAVING` 都会阻止操作。项目任务处于 `PENDING_REVIEW` 时也会阻止操作，无项目任务仍按原规则处理。
 - 成功停用角色时，其启用中的监控规则会暂停。重新启用角色不会自动恢复监控，需由用户逐条启用。角色删除后，关联规则、事件、建议和相应通知会隐藏。已确认交给其他角色的材料仍保留在接收方。
 
 ### 删除确认弹窗
@@ -220,14 +359,14 @@ X-Agent-Id: writer
 
 | 方法 | 路径 | 参数或正文 | 返回 |
 |---|---|---|---|
-| GET | `/api/agents/{agentId}/conversations` | 可选查询 `archived=false&limit=50&offset=0` | 按最近更新倒序的会话数组 |
-| POST | `/api/agents/{agentId}/conversations` | `{"title":"第一章大纲"}` | 新会话 |
+| GET | `/api/agents/{agentId}/conversations` | 可选查询 `archived=false&limit=50&offset=0`，可加 `projectId` | 按最近更新倒序的会话数组 |
+| POST | `/api/agents/{agentId}/conversations` | `{"title":"第一章大纲"}`，可加 `projectId`、`model`、`reasoningEffort` | 新会话 |
 | PUT | `/api/conversations/{conversationId}/title` | `{"title":"第一章定稿"}` | 修改后的会话 |
 | POST | `/api/conversations/{conversationId}/archive` | 无 | 归档后的会话 |
 | POST | `/api/conversations/{conversationId}/unarchive` | 无 | 恢复后的会话 |
 | GET | `/api/conversations/{conversationId}/messages` | 可选查询 `limit=50&afterId=0` | 按消息 ID 升序的消息数组 |
 
-会话的 `title` 非空白且最多 120。创建时无需推理授权，也不会启动模型。创建响应示意如下。
+会话的 `title` 非空白且最多 120。未指定模型或强度时可离线创建。指定任一项会读取模型目录并校验，不发起推理。创建响应示意如下。
 
 ```json
 {
@@ -240,7 +379,9 @@ X-Agent-Id: writer
   "createdAt": 1798000001000,
   "updatedAt": 1798000001000,
   "archived": false,
-  "archivedAt": null
+  "archivedAt": null,
+  "projectId": null,
+  "projectName": null
 }
 ```
 
@@ -268,7 +409,7 @@ X-Agent-Id: writer
 
 | 方法 | 路径 | 请求体 | 操作用途 |
 |---|---|---|---|
-| POST | `/api/conversations/{conversationId}/tasks` | `{"input":"给出两条标题。"}` | 创建独立任务，文件交付参数见下表 |
+| POST | `/api/conversations/{conversationId}/tasks` | `{"input":"给出两条标题。"}` | 可加本次 `model`、`reasoningEffort`，文件交付参数见下表 |
 | GET | `/api/tasks/{taskId}` | 无 | 任务详情，驱动按钮、排位和耗时 |
 | GET | `/api/tasks/{taskId}/result` | 无 | 任务原文、追加要求、当前已保存的输出 |
 | POST | `/api/tasks/{taskId}/steer` | `{"input":"请保留雨景。"}` | 向正在执行的同一轮追加要求 |
@@ -280,7 +421,7 @@ X-Agent-Id: writer
 <a id="delivery"></a>
 ### 选择交付方式
 
-`input` 是用户要求，`deliveryType` 决定是否发起文件审批。仅在对话框里输入“保存成文件”不会改变交付类型。文件由本机后端保存，模型只生成文本。
+`input` 是用户要求，`deliveryType` 控制平台产物交付。仅在对话框里输入“保存成文件”不会改变交付类型。绑定项目的 `TEXT` 任务还可能发起[项目操作审批](#project-approvals)，由本机后端在用户批准后执行。
 
 | `deliveryType` | `fileName` | 完整请求体示例 |
 |---|---|---|
@@ -299,8 +440,8 @@ X-Agent-Id: writer
 | `QUEUED` | 排队中 | 可取消。仅 `restartPaused=true` 时可点“恢复排队”，恢复后仍需等待调度 |
 | `RUNNING` | 启动中或生成中 | `turnId` 非空后允许“追加要求”和“停止生成”。刚领取任务时它可能仍为 `null` |
 | `INTERRUPTING` | 正在中断 | 禁用重复操作，等结束回执。模型若已完成，最终也可能是 `COMPLETED` |
-| `WAITING_APPROVAL` | 待审批 | 显示预览、修改、批准、拒绝和取消。先核对最新版本，不能追加要求或直接下载 |
-| `SAVING` | 保存中 | 禁用取消、修改和决策。等待结果，断线时查详情，不自动重写 |
+| `WAITING_APPROVAL` | 待审批 | 显示预览、批准、拒绝和取消。只对平台产物显示修改。先核对最新版本，不能追加要求或直接下载 |
+| `SAVING` | 保存或执行中 | 禁用取消、修改和决策。等待结果，断线时查详情，不自动重写 |
 | `COMPLETED` | 已完成 | 查看结果。有 `artifactId` 时查产物详情。存在 `reviewedAt` 时标注人工核对结论 |
 | `INTERRUPTED` | 已中断 | 展示已保存的部分输出及进度 |
 | `CANCELLED` | 已取消 | 可能是取消排队、退出授权取消排队、取消待审批任务或拒绝保存。拒绝保存时 `errorCode=APPROVAL_REJECTED`，原文仍可查看 |
@@ -313,7 +454,7 @@ X-Agent-Id: writer
 
 **恢复与核对**  重启后，普通任务、续接任务和交接任务的排队项仍为 `QUEUED` 且 `restartPaused=true`。原执行中或中断中的任务变为 `PENDING_REVIEW`，常见原因是 `SERVICE_RESTART`。恢复、核对和保存进度要求角色启用且会话未归档。核对不调用模型，保留原 `errorCode` 与 `finishedAt`，另写入 `reviewResult`、`reviewedAt`。已核对任务即使保留错误码，也应按最新状态展示。
 
-重启后，`WAITING_APPROVAL` 保留原申请和版本。`SAVING` 只核对已获批准的目标文件，字节数和摘要一致时补记产物并完成，其他情况转为 `PENDING_REVIEW`。前端不自动写文件或重新提交原决定。监控建议具有时效性，重启后既有待生成、生成中或有效的建议会失效。不要用“恢复排队”补发旧建议。
+重启后，`WAITING_APPROVAL` 保留原申请和版本。项目操作在 `SAVING` 时重启会转为待核对，不会重放。平台文件交付处于 `SAVING` 时只核对已获批准的目标文件，字节数和摘要一致时补记产物并完成，其他情况转为 `PENDING_REVIEW`。前端不自动写文件或重新提交原决定。监控建议具有时效性，重启后既有待生成、生成中或有效的建议会失效。不要用“恢复排队”补发旧建议。
 
 ### 同一个任务在不同响应里的字段
 
@@ -359,7 +500,13 @@ X-Agent-Id: writer
     "fileName":null,
     "modelFinishedAt":1798000008000,
     "sourceType":"USER",
-    "sourceId":null
+    "sourceId":null,
+    "projectId":null,
+    "projectName":null,
+    "model":"model-a",
+    "reasoningEffort":"medium",
+    "modelSource":"PLATFORM",
+    "reasoningEffortSource":"MODEL_DEFAULT"
   },
   "agentName":"写作助手",
   "conversationTitle":"第一章大纲",
@@ -422,7 +569,13 @@ X-Agent-Id: writer
     "fileName":null,
     "modelFinishedAt":null,
     "sourceType":"USER",
-    "sourceId":null
+    "sourceId":null,
+    "projectId":null,
+    "projectName":null,
+    "model":"model-a",
+    "reasoningEffort":"medium",
+    "modelSource":"PLATFORM",
+    "reasoningEffortSource":"MODEL_DEFAULT"
   }],
   "page":1,
   "pageSize":20,
@@ -453,7 +606,7 @@ X-Agent-Id: writer
 | `GLOBAL_LIMIT` | 执行名额已满，等待其他任务或模型验证结束 |
 | `AUTH_REQUIRED` | 检查账号状态并按提示授权 |
 | `USAGE_LIMIT` | 等待套餐用量恢复，再验证模型 |
-| `MODEL_UNAVAILABLE` | 检查授权和模型验证状态 |
+| `MODEL_UNAVAILABLE` | 根据这条任务的 `model` 检查验证状态。用户可验证该模型，无需改动其他角色的设置 |
 | `null` | 非排队或暂无明确阻塞原因。排队时可显示“等待调度” |
 
 等待审批或保存期间释放模型名额，其他角色仍可占用两个名额。同角色仍允许新建排队任务。比如任务 B 的 `status=QUEUED`、`queueReason=WAITING_APPROVAL`，需要处理的是前面的任务 A。用 `GET /api/tasks?agentId=writer&status=WAITING_APPROVAL&status=SAVING` 定位 A，不要拿 B 的 ID 去审批。队列先报告重启暂停，再报告同角色交付阻塞，随后才是账号、角色忙和全局容量。
@@ -461,9 +614,9 @@ X-Agent-Id: writer
 恢复后仍遵循原角色的入队顺序，恢复后面的任务无法跳过暂停的队首。授权或额度问题可能让尚未发给模型的任务从 `RUNNING` 回到 `QUEUED`，发生冲突时重查详情，避免用固定的状态大小比较来判断新旧。
 
 <a id="approvals"></a>
-## 8. 文件审批中心
+## 8. 文件和命令审批中心
 
-待办页按 `status=PENDING` 找待处理版本。进入详情后，只有 **`status=PENDING` 且 `taskStatus=WAITING_APPROVAL`** 才展示决策按钮。审批对象的 `id` 是本版本的审批 ID，关联任务使用 `taskId`。从任务或通知进入时取 `approvalId`。
+先按审批类型区分平台产物和[项目文件或命令](#project-approvals)。下文以平台产物举例。待办页按 `status=PENDING` 找待处理版本。进入详情后，只有 **`status=PENDING` 且 `taskStatus=WAITING_APPROVAL`** 才展示决策按钮。审批对象的 `id` 是本版本的审批 ID，关联任务使用 `taskId`。从任务或通知进入时取 `approvalId`。
 
 | 方法 | 路径 | 查询或正文 | 返回 |
 |---|---|---|---|
@@ -518,6 +671,8 @@ X-Agent-Id: writer
   "verification": "保存后核对文件大小和 SHA-256 内容摘要。",
   "artifactId": null,
   "errorCode": null,
+  "projectOperation": null,
+  "executionResult": null,
   "operations": [
     {
       "id": "3",
@@ -534,7 +689,7 @@ X-Agent-Id: writer
 `action=SAVE_TEXT_FILE` 表示本次授权仅用于新增一份文本文件。`operations` 是该任务所有版本的操作记录，按操作记录 ID 升序。操作的 `id`、`taskId`、`approvalId` 均为字符串。动作包括 `REQUEST` 申请、`REVISE` 旧版失效、`APPROVE` 批准、`REJECT` 拒绝、`CANCEL` 取消、`SAVE` 保存、`RECOVER` 重启核验。`result` 记录审批状态、保存结果或错误码，`createdAt` 是操作时间。
 
 <a id="revise"></a>
-### 修改范围后重新确认
+### 修改平台产物范围后重新确认
 
 用户把原文改为 Markdown，在正文前增加标题。提交时用刚才打开的审批 ID，**修改成功只产生新申请**。
 
@@ -578,6 +733,52 @@ X-Agent-Id: writer
 ```json
 {"code":"APPROVAL_VERSION_MISMATCH","message":"审批版本不匹配，请重新核对"}
 ```
+
+<a id="project-approvals"></a>
+### 8.1 项目文件与命令的审批
+
+只有已绑定项目的 `TEXT` 任务能提出项目操作。用户可在输入框中要求“请在现有的 docs 目录下新增 quickstart.md，内容为运行说明，先提交修改申请”或“申请运行 git --version 查看 Git 版本”。每条任务最多提出一项操作。模型输出中的代码块或命令字符串没有执行权限，前端不要解析文本生成审批，也不要直接调用本机终端。
+
+1. 收到 `task.waiting_approval` 后按任务详情的 `approvalId` 加载审批。**用审批的 `deliveryType` 分流**，任务本身的 `deliveryType` 仍为 `TEXT`。审批列表的 `fileName` 仅用于展示文件相对路径或命令摘要。
+2. 审批详情的 `projectOperation` 包含 `projectId`、`action`、`reason`、`impact`、`verification` 以及互斥的 `change` 和 `command`。按项目 ID 取名称与路径，一起展示角色、任务、用途、影响和验证方式。按普通文本转义显示全部代码和命令输出。顶层 `content` 为 `null`，顶层 `sizeBytes`、`sha256` 对应整份操作申请。
+3. 禁止项目操作改版。需换文件、修改正文或命令时，先拒绝或取消原申请，再由用户提交新任务并重新预览。审批请求只带 `{"version":1}` 中的实际版本号，走第 8 节的批准或拒绝接口。每次授权仅绑定当前申请。不要提供“以后始终允许”。
+4. 等待期间可取消任务。审批转为 `APPROVED` 后，按 `taskStatus` 展示正在执行、完成、失败或待核对。项目操作不会生成 `artifactId`，不要显示平台产物下载按钮。后续分析或下一项操作由用户另发任务。
+
+**文件审批 `PROJECT_FILE`。** 展示 `change.path`、原文 `before`、完整目标内容 `after` 和行差异 `diff`。`change.sha256` 是原文件内容摘要。`before=null` 且 `sha256=null` 表示仅新增，`before=""` 表示修改已有空文件。一次只处理一个文件，父目录必须已存在，不支持删除或移动。审批前源文件已被改动时，执行可能返回 `taskStatus=FAILED` 和 `errorCode=PROJECT_FILE_CHANGED`。保留当前文件，要求用户重新发起任务。下方仅展示新增文件时的 `projectOperation` 对象。
+
+```json
+{
+  "projectId":"614d0091-cb72-46f0-879c-9cdfc3439ddd",
+  "action":"PROJECT_FILE",
+  "reason":"补充示例项目的说明",
+  "impact":"在已有 docs 目录新增 quickstart.md",
+  "verification":"核对新文件正文",
+  "change":{
+    "path":"docs/quickstart.md",
+    "before":null,
+    "after":"# 运行说明\n",
+    "diff":"@@ -0,0 +1,1 @@\n+# 运行说明\n",
+    "sha256":null
+  },
+  "command":null
+}
+```
+
+**命令审批 `PROJECT_COMMAND`。** 展示 `projectOperation.command` 里的 `projectRoot`、实际工作目录 `cwd`、程序 `executable`、参数数组 `command`、程序摘要 `sha256` 和适用时的 `indexSha256`。工作目录与项目目录可能不同。保留参数边界，不从命令摘要拼接可执行字符串。此版本只允许以下组合。
+
+| `projectOperation.command.command` | 操作用途 |
+|---|---|
+| `["java","--version"]` | 查询后端使用的 Java 版本 |
+| `["git","--version"]` | 查询本机受支持的 Git 版本 |
+| `["git","ls-files","--cached"]` | 从隔离的项目 Git 索引副本读取已跟踪文件名，过滤受限路径 |
+
+没有通用 shell、Maven 构建或任意参数入口。程序或索引在审批期间发生变化可能返回 `COMMAND_CHANGED`，原申请不得重放。实际执行后从**审批详情顶层**读取 `executionResult`。下方为命令成功的结构示例。
+
+```json
+{"exitCode":0,"timedOut":false,"output":"git version 2.48.1.windows.1\n","durationMs":52,"truncated":false}
+```
+
+命令执行时限 10 秒，输出上限 16 KiB，`truncated=true` 时标记输出不完整。`executionResult=null` 时不可推定已成功。非零退出码视为失败。`COMMAND_TIMEOUT`、`COMMAND_UNCERTAIN`、`WRITE_UNCERTAIN` 或执行中的服务重启可导致 `PENDING_REVIEW`。请先核对执行记录及本机状态，避免重放。仍待审批就重启的申请继续等待用户决定。
 
 <a id="artifacts"></a>
 ## 9. 产物与下载
@@ -1133,7 +1334,7 @@ X-Agent-Id: writer
 }
 ```
 
-后端在任务出队执行时选取本角色最近确认的经验，每次最多 5 条，含提示及标注合计不超过 4000 字符，按完整记录选取。普通任务、交接任务和续接任务只用本角色的非监控经验。监控任务只用本角色同一规则及版本的监控经验。前端不必在消息里再次拼接经验。修改已确认记录或将其删除后，后端停止向新请求补充旧内容，历史会话仍可能保留此前的上下文。
+后端在任务出队执行时选取本角色最近确认的经验，每次最多 5 条，含提示及标注合计不超过 4000 字符，按完整记录选取。普通任务只用本角色同一项目下的非监控经验。无项目会话、交接任务和续接任务只用本角色未绑定项目的非监控经验。监控任务只用本角色同一规则及版本的监控经验。前端不必在消息里再次拼接经验。修改已确认记录或将其删除后，后端停止向新请求补充旧内容，历史会话仍可能保留此前的上下文。
 
 <a id="checkpoints"></a>
 ## 15. 结构化进度
@@ -1353,17 +1554,19 @@ data:{"continuationId":"8cb91694-589c-4e2e-b847-56c824ad6397","agentId":"writer"
 
 | 事件名 | 数据 | 收到后的处理 |
 |---|---|---|
-| `auth.changed` | 完整授权状态 | 更新账号提示，重查队列、任务和通知。退出授权批量取消排队时不能依赖逐条中断事件 |
+| `auth.changed` | 完整授权状态 | 更新账号提示和可用模型，重查队列、任务和通知。退出授权批量取消排队时不能依赖逐条中断事件 |
 | `agent.created`、`agent.updated`、`agent.enabled`、`agent.disabled` | `agentId` | 刷新角色列表和当前角色详情 |
 | `agent.deleted` | `agentId` | 移除对应缓存和选中态，关闭该角色的弹窗，刷新任务、审批、通知、监控、交接、经验、进度与续接视图及统计 |
 | `agent.status` | `agentId`、`status` | 只更新该角色的状态，控制按钮仍看任务详情 |
+| `project.created`、`project.updated`、`project.deleted` | `projectId` | 刷新项目和会话列表。移除后清空该项目的目录缓存，保留历史会话，禁止静默改绑 |
+| `project.operation.finished` | `agentId`、`taskId`、`approvalId`、`status` | 按角色头重查审批、执行结果、任务详情和项目目录。根据任务状态判断是否成功 |
 | `conversation.updated` | `agentId`、`conversationId` | 创建、改名、归档、取消归档都用此事件，重新读取对应会话列表 |
 | `task.queued` | 任务快照 | 按 `id` 合并到任务列表，刷新所属会话的最近任务 |
 | `task.started` | 任务快照 | 记录本轮任务与会话归属，检查 `turnId` 后启用控制 |
 | `message.delta` | `agentId`、`conversationId`、`taskId`、`delta` | 仅将增量追加到匹配的任务气泡，不拼到“当前选中会话”的最后一条消息 |
 | `task.queue.changed` | `{"refresh":true}` | 合并短时间内重复刷新，重读角色、队列、统计和选中任务详情 |
 | `task.waiting_approval` | 任务快照 | 结束生成提示并补读消息，取详情的 `approvalId`。改版也会发送该事件 |
-| `task.saving` | 任务快照 | 切换至保存中，禁用取消与决策，等待任务终态 |
+| `task.saving` | 任务快照 | 切换至保存或执行中，禁用取消与决策，等待任务终态 |
 | `task.completed` | 任务快照 | 按任务 ID 获取最终结果，补读消息并刷新会话。结果含 `artifactId` 时刷新产物 |
 | `task.interrupted` | 任务快照 | 按 `status` 区分 `INTERRUPTED` 和 `CANCELLED` |
 | `task.failed` | 任务快照 | 按 `status` 区分 `FAILED` 和 `PENDING_REVIEW`，后者显示核对入口 |
@@ -1396,6 +1599,7 @@ data:{"continuationId":"8cb91694-589c-4e2e-b847-56c824ad6397","agentId":"writer"
 6. **补齐文件和通知。** 重查待审批列表和统计、通知列表和未读数。对打开的审批弹窗重新核对任务的 `approvalId` 与审批 `version`。发现变更时要求重新预览。对 `SAVING` 查任务和结果，已生成产物时查 `integrity`。等待审批时停止模型输出轮询，保留事件监听。断线期间不重发决策。
 7. **核对监控和交接。** 重查规则、事件及统计、最新建议和交接记录。依据当前规则重新判断读数与建议是否有效，过期立即撤下。确认交接后若响应丢失，先按 `handoffId` 读取已确认记录，不自动重建预览或发起分析。
 8. **补齐经验、进度和续接。** 按角色更新经验列表，用来源任务读取当前版本。重查当前任务进度和续接记录，按记录 ID 匹配确认结果。重连后不自动确认草稿或续接预览。
+9. **核对项目和模型选择。** 重新读取项目及可用状态，按当前授权读取模型目录和会话有效设置。查询待处理项目审批和已批准操作的实际结果，保留尚未发送的本次任务选项，不自动验证或重发。
 
 **为什么要从提交前的游标补读**
 
@@ -1421,6 +1625,13 @@ HTTP 失败通常返回以下结构。程序按 HTTP 状态和 `code` 分支，`
 | HTTP | 常见错误码 | 建议交互 |
 |---|---|---|
 | 400 | `BAD_REQUEST` | 检查必填字段、长度、角色头、分页、日期和枚举。删除角色还要检查确认头 |
+| 400 | `INVALID_PROJECT_PATH` | 请输入已存在的本机绝对目录，检查盘符、目录和读取权限 |
+| 400 | `MODEL_NOT_FOUND`、`UNSUPPORTED_REASONING_EFFORT` | 保留草稿，重新获取模型及其支持的强度，提示重新选择 |
+| 403 | `PROJECT_PATH_DENIED` | 提示路径或内容超出允许范围，禁止重定向到其他目录 |
+| 404 | `PROJECT_NOT_FOUND` | 项目不存在或已解除关联，刷新项目列表，历史会话仍可查看 |
+| 409 | `PROJECT_EXISTS`、`PROJECT_UNAVAILABLE` | 选择已登记的项目，或检查原目录是否移动、替换、失去访问权限 |
+| 409 | `MODEL_MISMATCH` | 后端收到的模型与所选模型不一致，停止提交并重新核对目录和配置 |
+| 502 | `MODEL_CATALOG_EMPTY`、`MODEL_CATALOG_INVALID` | 检查本机 Codex 版本及模型目录，用户可主动刷新 |
 | 400 | `INVALID_FILE_NAME`、`INVALID_DELIVERY_TYPE`、`BAD_REQUEST` | 核对文件名与类型、审批版本的数据类型、决策请求额外字段、编辑正文及通知开关 |
 | 400 | `BAD_REQUEST` | 另查阈值次序、停止时间、采样类型和上下文。交接检查目标、指令和两种材料的互斥约束 |
 | 400 | `BAD_REQUEST` | 检查经验的采纳状态和版本、进度字段类型与长度、续接材料是否为空或重复，所选产物与 `artifactId` 是否匹配 |
@@ -1437,7 +1648,7 @@ HTTP 失败通常返回以下结构。程序按 HTTP 状态和 `code` 分支，`
 | 409 | `AGENT_DISABLED`、`CONVERSATION_ARCHIVED`、`ACTIVE_TASKS` | 提供启用、取消归档或查看相关活动任务入口。暂停的队列项也属于活动任务 |
 | 409 | `DELETION_PREVIEW_INVALID`、`DELETION_SCOPE_CHANGED` | 丢弃旧令牌，获取新预览并再次等待确认 |
 | 409 | `APPROVAL_VERSION_MISMATCH`、`APPROVAL_CLOSED` | 关闭旧版的决策入口，重查任务和关联申请，重新展示当前版 |
-| 409 | `APPROVAL_SCOPE_CHANGED`、`APPROVAL_UNCHANGED` | 前者表示内容校验失败，停止批准并核对。后者表示没有改动，无需创建新版 |
+| 409 | `APPROVAL_SCOPE_CHANGED`、`APPROVAL_UNCHANGED` | 前者表示内容校验失败或尝试改版项目操作，停止批准并核对。后者表示没有改动，无需创建新版 |
 | 409 | `ARTIFACT_UNVERIFIED` | 未核验的文件不能人工标记完成。重新查看核对选项 |
 | 409 | `ARTIFACT_MISSING`、`ARTIFACT_MODIFIED`、`ARTIFACT_UNAVAILABLE` | 取消下载，显示文件现状并引导核对本机文件 |
 | 409 | `MONITOR_INACTIVE`、`MONITOR_EXPIRED` | 停止上报并刷新规则状态。到期后先调整停止时间，再启用 |
@@ -1453,7 +1664,7 @@ HTTP 失败通常返回以下结构。程序按 HTTP 状态和 `code` 分支，`
 | 502、503 | `OAUTH_UNAVAILABLE`、`OAUTH_REJECTED` | 核对授权服务连通性和后端 HTTPS 代理。浏览器能打开授权页仍可能发生后端换码失败 |
 | 502、503 | `CODEX_START_FAILED`、`CODEX_FAILED`、`VERIFY_TIMEOUT`、`INVALID_MODEL_RESPONSE` | 检查本机 CLI、网络和验证结果，避免自动重复推理 |
 
-任务被受理后仍可能异步失败。详情中的 `errorCode` 可用于补充提示，例如 `RESUME_FAILED` 表示原线程恢复失败，应展示最后保存的进度，由用户决定是否[在新会话继续](#continuations)。`CONTINUATION_MATERIAL_INVALID` 表示续接材料校验失败，提示用户回到来源任务重新核对。`EMPTY_OUTPUT` 表示没有有效文本。`SERVICE_RESTART` 或 `CODEX_DISCONNECTED` 伴随 `PENDING_REVIEW` 时，应先核对实际输出。
+任务被受理后仍可能异步失败。项目操作还需检查[审批详情中的执行结果](#project-approvals)，例如 `COMMAND_UNAVAILABLE`、`COMMAND_FAILED`、`PROJECT_FILE_UNAVAILABLE`。详情中的 `errorCode` 可用于补充提示，例如 `RESUME_FAILED` 表示原线程恢复失败，应展示最后保存的进度，由用户决定是否[在新会话继续](#continuations)。`CONTINUATION_MATERIAL_INVALID` 表示续接材料校验失败，提示用户回到来源任务重新核对。`EMPTY_OUTPUT` 表示没有有效文本。`SERVICE_RESTART` 或 `CODEX_DISCONNECTED` 伴随 `PENDING_REVIEW` 时，应先核对实际输出。
 
 读请求可提供重试。创建、发送、追加、验证或删除操作出现网络超时时，先查询资源实际状态，避免无条件重放。保存进度或执行控制请求时，操作完成前禁用对应按钮。
 
@@ -1465,7 +1676,7 @@ HTTP 失败通常返回以下结构。程序按 HTTP 状态和 `code` 分支，`
 | 编号 | 联调操作 | 通过条件 |
 |---|---|---|
 | FE-01 | 从前端实际来源请求状态、角色列表、SSE，并发送带角色头的 JSON 请求 | REST 可读，跨域预检通过，SSE 持续连接且增量及时到达 |
-| FE-02 | 完成浏览器授权并返回原页面 | 能区分已登录、已授权、已验证。仅 `READY` 开放提交，刷新页面不重复验证 |
+| FE-02 | 完成浏览器授权并返回原页面 | 能区分已登录、已授权、已验证。仅 `READY` 且目标模型已验证时开放提交，刷新页面不重复验证 |
 | FE-03 | 新建两个同名角色，分别维护记忆，切换后改名 | 角色按 ID 区分，记忆、会话、草稿均不串用 |
 | FE-04 | 新建、改名、归档、查看历史、取消归档并续聊 | 归档列表独立，恢复后本地会话 ID 不变。使用错误角色头读取返回 404 |
 | FE-05 | 两个角色同时执行，给其中一个角色再提交两项 | 正确展示并行输出、同角色队列和排位。最近提交任务不会取代正在运行的控制目标 |
@@ -1503,5 +1714,22 @@ HTTP 失败通常返回以下结构。程序按 HTTP 状态和 `code` 分支，`
 | FE-37 | 确认同角色续接，重复提交同一预览 ID，再从源任务和目标任务查续接列表 | 只产生一个独立会话和目标任务。双向能找到同一记录。目标来源为 `USER` 且 `sourceId` 对应记录 ID，文件仍需独立审批 |
 | FE-38 | 断开 SSE 后在另一页面确认经验、保存步骤、发起续接，再重连 | 能恢复经验状态、最新进度和续接记录，不重复提交确认，不覆盖本地未保存输入 |
 | FE-39 | 查看测试角色删除预览，编辑经验或进度后尝试使用旧令牌 | 同时展示经验、结构化进度与续接数量，过期令牌无法删除。重新确认删除后，相关记录不再可见 |
+
+### P5 重点联调
+
+请使用独立的临时项目，不要在真实业务目录试写。下面是建议验收步骤，不代表已经在前端执行。
+
+| 编号 | 联调操作 | 通过条件 |
+|---|---|---|
+| FE-40 | 添加两个测试项目，尝试重复路径、无效目录、越界路径 | 合法目录可用，有问题的请求被拒绝，页面不会自动切换项目 |
+| FE-41 | 同一角色在两个项目分别开会话，浏览目录、读取不同标记文件，再切回原会话 | 消息、文件和普通经验不串项目。无项目会话仍可对话 |
+| FE-42 | 项目改名、移走、移除、重新登记 | 列表正确反映可用状态，有活动任务时禁止移除。移除不删除文件，新项目 ID 不会接管旧会话 |
+| FE-43 | 查看模型目录，仅验证 A，再选择 B | B 仍需验证。成功验证 B 后保留 A 状态。仅改变支持的强度不会再次验证 |
+| FE-44 | 设置平台、角色、会话默认值，单条任务覆盖模型及强度 | 任务快照中的值和来源符合预期，下一条恢复会话设置，无效组合保留草稿并提示 |
+| FE-45 | 任务排队后改默认值，在隔离实例重启并恢复排队 | 已记录的模型与强度不变，暂停队首不能被同角色后续任务跳过 |
+| FE-46 | 分别预览新增和修改文件，拒绝一次、批准一次，再核对重复批准 | 审批前和拒绝后原文件不变。批准只写指定版本一次，项目信息、差异可查，无下载按钮 |
+| FE-47 | 待审批期间从外部编辑目标文件后批准 | 保留外部编辑，显示执行失败和原因，原审批不可重用 |
+| FE-48 | 分两次申请 `java --version`，先拒绝再批准 | 拒绝不执行，批准后查看退出码、耗时及输出，重复批准不会再次运行 |
+| FE-49 | 断开 SSE 后从另一窗口批准项目操作，再恢复连接 | 重查审批、任务和执行结果，不重复发送决定，项目目录和消息中心同步 |
 
 独立前端项目可单独保存本指南。需要逐接口核对完整请求、响应与 cURL 时，参阅[后端接口契约](./api.md)。启动、数据迁移和回退见[后端运行说明](../README.md)。示例中的资源 ID 需替换，OAuth 回调、删除令牌、交接及续接预览 ID 须通过实际流程取得。
