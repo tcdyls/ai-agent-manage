@@ -1,66 +1,102 @@
 # ai-agent-manage
 
-P5 是运行在 Windows 个人电脑上的多智能体后端，支持本机项目选择、模型与推理强度设置、项目操作审批、角色经验、结构化进度、同角色任务续接、本地数值监控、策略建议和角色交接。原有纯文本回复、文件审批、站内消息与可选的 Windows 提醒继续可用。写作助手 `writer`、设计助手 `designer` 和用户创建的角色共享一个 ChatGPT 套餐授权。每个角色独立管理 Codex 进程、会话和长期记忆。项目仅提供 REST 与 SSE，详见 [接口契约和全字段 cURL](docs/api.md) 与 [P0～P5 前端接入指南](docs/frontend-integration.md)。
+在一台 Windows 电脑上管理多个 AI 助手。它们共享一个 ChatGPT 账号的套餐授权，各自保留会话、记忆和 Codex 工作目录。你可以让写作助手整理一段文字，把核对过的摘要交给设计助手，也可以绑定本机项目，逐项审查助手提出的文件修改和命令。
 
-## 从 P0～P4 升级
+本仓库用 **Java 21、Spring Boot 4.2.1 和 SQLite** 提供 REST API 与 SSE 事件流。图形界面在 [Orbit 前端仓库](https://github.com/tcdyls/ai-agent-manage-ui)。只使用 API 时无需安装前端。
 
-1. 在原服务核对活动任务，等待结束或主动取消、中断。停止旧服务，备份整个数据目录（默认 `%LOCALAPPDATA%\AiAgentManage`），包含数据库、所有角色的 Codex 会话和工作目录。备份含私人数据和加密凭据，请限制访问。P0 不识别后续版本的目录锁。
-2. 按下节构建 P5。可先选空闲端口，用独立副本加 `--platform.data-dir=副本完整路径` 和 `--server.port=17862` 试升。只核对本地数据，避免副本与正式库分别续期同一份凭据。
-3. 用原数据目录启动 P5。原会话继续使用无项目模式，原任务不会追填未记录的模型。首次手动恢复旧排队任务时按当时的设置确定模型。旧版如果只验证了未指定名称的默认模型，需要重新验证具体模型。已有库按版本顺序升级至 SQLite `user_version=5`，新库直接初始化到版本 5。迁移在同一事务中核对结构和外键，保留历史 ID、凭据、对话线程、任务和进度。P0～P2 任务默认来源为 `USER`，P3 任务保留原来源。升级时不会把旧任务自动转换成经验或续接请求，不补发历史通知。结构或版本异常时停止启动，迁移失败会回滚。
-4. 检查授权状态、角色、会话、任务详情以及消息中心。仅在需要时执行模型验证。回退时先停服，另存 P5 数据，再用完整旧备份和旧程序恢复。旧程序不得直接打开 P5 库，旧备份不含升级后的新记录和文件。
+> **仅供单用户在可信电脑上运行。** 本机进程可直接调用 API，读取会话或作出审批决定。请保持回环监听，不要转发端口。模型推理需要联网，输入、相关记忆、技能内容和工具读取的项目文本可能发往模型。请先用无敏感信息的目录试用。
+
+[本机启动](#本机启动) · [首次授权](#首次授权) · [项目操作](#项目操作) · [技能管理](#技能管理) · [本地数据与恢复](#本地数据与恢复) · [验收](#验收)
 
 ## 本机启动
 
-需要 JDK 21、Maven 和 Windows 原生 Codex CLI。默认使用 npm 安装的 CLI 路径，协议测试基线为 0.146.0。以下命令只设置当前 PowerShell 的 Java 环境，构建和测试报告分别写到构建目录和外部测试目录。
+**已有数据的用户请先看[升级与回退](#升级与回退)。** 服务启动时会自动检查并迁移数据库。首次使用无需安装数据库服务或手工执行 SQL。
 
-```powershell
-$env:JAVA_HOME = "$HOME\.jdks\ms-21.0.11"
-$env:Path = "$env:JAVA_HOME\bin;$env:Path"
-$report = "D:\Codex测试报告\ai-agent-manage\$(Get-Date -Format yyyyMMdd-HHmmss)-P5"
-New-Item -ItemType Directory -Path "$report\tmp" -Force
-mvn package "-Dtest.report.dir=$report\surefire" "-DargLine=-Djava.io.tmpdir=$report\tmp"
-java -jar target\ai-agent-manage-0.1.0-SNAPSHOT.jar
-```
+### 1. 准备环境
 
-访问 [本机授权状态](http://127.0.0.1:17860/api/auth/status) 应返回 JSON。根路径没有管理页面。仅在单用户可信电脑上启动，同一数据目录只运行一个实例。服务不提供局域网身份认证，本机其他进程可直接访问 API，包括会话和任务操作。请勿转发端口。
-
-如果浏览器可以登录但 Java 换码提示 `OAUTH_UNAVAILABLE`，请先检查 Java 到授权服务的 HTTPS 连通性。Java 的默认代理选择器可能不会直接采用 `HTTPS_PROXY`。本机已配置可信的 HTTP 代理 `127.0.0.1:1080` 时，可用下面一行替换上面的启动命令。两个参数只影响该 JVM，仍校验 TLS 证书。Codex 子进程从启动环境继承 `HTTPS_PROXY`，仅在已有可信代理时使用。
-
-```powershell
-java "-Dhttps.proxyHost=127.0.0.1" "-Dhttps.proxyPort=1080" -jar target\ai-agent-manage-0.1.0-SNAPSHOT.jar
-```
-
-| 参数 | 默认行为 |
+| 依赖 | 用途与检查 |
 |---|---|
-| `--server.port=17860` | 仅监听 127.0.0.1。授权期间保持同一端口 |
-| `--platform.codex-path=完整路径` | 指向原生 codex.exe，不能填 npm 的 ps1 或 cmd 包装文件 |
-| `--platform.model=模型标识` | 留空使用该版本 Codex 默认模型。更换模型后重新执行套餐验证 |
-| `--platform.allowed-origin=http://127.0.0.1:5173` | 默认只允许同源网页。仅在需要时配置可信本机前端的准确来源 |
-| `--platform.data-dir=完整路径` | 默认使用 %LOCALAPPDATA%\AiAgentManage |
+| Windows x64、JDK 21、Maven | 在 PowerShell 中运行 `java -version` 和 `mvn -v`，确认二者使用 JDK 21。凭据保护和受限执行依赖 Windows 能力 |
+| Windows 原生 Codex CLI | 加载模型目录和推理时，后端通过标准输入输出调用 `codex.exe app-server`。需要原生可执行文件，不能传入 `.cmd` 或 `.ps1` |
+| ChatGPT 账号与网络 | 授权、模型验证和推理需要相应权限。未登录时可管理角色、记忆和本地历史 |
+
+[默认配置](src/main/resources/application.yml)按 npm 全局安装的 `@openai/codex` 查找 Windows x64 程序。旧版文档记录的协议测试基线为 `0.146.0`，仓库未锁定 CLI 版本。安装路径不同时，可按下文指定完整路径。
+
+### 2. 构建并启动
+
+在本仓库根目录运行。以下命令跳过测试，测试方法见[验收](#验收)。
+
+```powershell
+mvn package "-DskipTests"
+java -jar .\target\ai-agent-manage-0.1.0-SNAPSHOT.jar "--platform.allowed-origin=http://127.0.0.1:5173"
+```
+
+另开一个 PowerShell 窗口，检查服务是否可访问。
+
+```powershell
+$api = 'http://127.0.0.1:17860/api'
+Invoke-RestMethod "$api/auth/status"
+```
+
+空数据目录首次启动时应返回含 `status`、`loggedIn` 等字段的响应，未登录状态为 `NOT_LOGGED_IN`。根路径没有管理页面。使用界面时按[前端说明](https://github.com/tcdyls/ai-agent-manage-ui#启动联机版)启动 Orbit，直接使用 API 时可省略启动命令中的 `--platform.allowed-origin`。
+
+### 3. 按需调整参数
+
+以下参数加在 JAR 文件名之后。一个数据目录只能由一个实例使用。
+
+| 参数 | 默认值与用途 |
+|---|---|
+| `--server.port=17860` | 默认监听 `127.0.0.1:17860`。改端口时同步调整前端 `VITE_API_PORT` 和示例中的 `$api`，授权期间保持端口不变 |
+| `--platform.allowed-origin=http://127.0.0.1:5173` | 默认留空，仅接受同源网页。使用前端时精确匹配协议、主机和端口，末尾不带 `/` |
+| `--platform.codex-path=完整路径` | 指定实际的 `codex.exe`。例如在安装目录中用 `Get-ChildItem -Recurse -File -Filter codex.exe` 查找 |
+| `--platform.model=模型标识` | 平台未配置模型时使用，留空则使用模型目录中的默认项 |
+| `--platform.data-dir=完整路径` | 默认 `%LOCALAPPDATA%\AiAgentManage`，未设置 `LOCALAPPDATA` 时使用用户主目录下的 `AiAgentManage`。建议放在仓库和被管理的项目之外 |
 
 ## 首次授权
 
-在第二个 PowerShell 窗口运行下面两行。只在系统浏览器内登录，不要将授权链接、回调地址或令牌分享给他人。
+使用 Orbit 时，点击“连接 ChatGPT”并在回调成功后验证所选模型。使用 API 时，在上面定义了 `$api` 的窗口运行以下命令，二选一即可。
 
 ```powershell
-$login = Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:17860/api/auth/login'
+$login = Invoke-RestMethod -Method Post -Uri "$api/auth/login"
 Start-Process -FilePath $login.authorizationUrl
 ```
 
-1. 在 OpenAI 官方页面核对应用 `ai_agent_manage` 并选择本人账号和套餐权限。授权入口有效期 10 分钟。新的登录尝试会使上一个入口失效。
-2. 浏览器成功跳回本机后，状态应为 `UNVERIFIED`。如果只授予身份权限，状态为 `PLAN_DENIED`。
-3. 调用 `POST /api/auth/verify`。该请求消耗真实套餐用量，用临时线程验证随机标记和最终状态，`READY` 表示至少一个模型验证通过。提交任务前还要确认所选模型在 `GET /api/models` 中的 `verified` 为真。额度不足时先检查 ChatGPT 用量设置，平台不回退到额外计费 API。账户本身是否允许消耗积分由 ChatGPT 设置决定。
-4. 使用 [接口示例](docs/api.md) 添加记忆、创建会话、订阅事件和提交任务。任务接口使用本地会话 ID 及 `X-Agent-Id`，不得传入底层 Thread 或 Turn 作为操作目标。
+1. 在浏览器中核对应用 `ai_agent_manage`，用本人账号授权。入口有效期 10 分钟，新登录会使上一个入口失效。请勿分享授权链接、回调地址或令牌。
+2. 成功后浏览器跳回本机状态页。`UNVERIFIED` 表示需要验证模型，`PLAN_DENIED` 表示尚未获得套餐权限。遇到 `INVALID_STATE` 时关闭旧回调页，重新发起登录。
+3. 完成回调后再执行下面的命令。**验证会发起真实推理并消耗额度。** `READY` 表示至少有一个模型通过验证，提交前还要检查目标模型的 `verified`。额度不足时检查账号用量设置，平台不会改用额外计费的 API Key。
 
-授权由本平台独立申请，不读取日常 Codex 的登录文件。退出时平台尝试撤销远端会话并清除本地凭据，保留同一账号的注册映射和本地业务记录。若远端撤销未确认，可在 ChatGPT 设置中断开连接。
+```powershell
+Invoke-RestMethod -Method Post -Uri "$api/auth/verify"
+Invoke-RestMethod "$api/models"
+```
 
-## 项目与模型设置
+平台单独申请授权，为每个角色设置独立的 `CODEX_HOME`。同一数据目录绑定原账号。退出时尝试撤销远端会话并清除本地凭据，保留账号映射和业务记录。若撤销未确认，可在 ChatGPT 设置中检查连接。
 
-1. 使用 `POST /api/projects` 登记本机目录，随后在创建会话时指定 `projectId`。切换项目需要新建会话。移除登记保留原目录，历史会话仍可查询。无项目会话不提供任何项目工具。
-2. 在 `GET /api/models` 查看候选模型和支持的推理强度，主动调用 `POST /api/models/verify` 验证所选模型。模型和强度按本次任务、会话、角色、平台的顺序取值。切换模型且没指定强度时使用新模型默认值。入队后不再跟随默认设置变化。
-3. 模型只能通过受控工具列目录、按文件名搜索或读取最多 128 KiB 的 UTF-8 文本。查询结果会发给当前模型并可能保留在线程历史中。即使有敏感路径、凭据特征和链接检查，也请只选择允许提供给模型的项目。角色偏好和决定在项目间共享，经验按项目隔离。交接、续接和监控不会继承项目权限。
-4. 项目会话的 `TEXT` 任务每次至多提交一份操作申请。查看审批详情中的 `projectOperation`，核对目的、影响、验证方式和文件差异或完整参数。批准后执行一次，原文件已变化时拒绝覆盖。审批成功与执行成功分开判断，查看 `taskStatus`、`errorCode` 和命令的 `executionResult`。拒绝、取消或中断后不会自行批准。已有平台文件交付仍使用独立产物目录。
-5. 仅支持 `java --version`、`git --version` 和 `git ls-files --cached`。程序从受信安装位置启动，Git 查询使用已核对的索引副本，不加载项目 Git 配置、脚本或钩子。输出限制为 16 KiB，超时 10 秒。暂不执行任意终端命令、Maven 构建、删除或移动文件。操作结果由用户查看，后续工作需再提交任务。
+<details>
+<summary>浏览器登录成功，但后端提示 OAUTH_UNAVAILABLE</summary>
+
+如果浏览器可以登录但 Java 换码提示 `OAUTH_UNAVAILABLE`，请先检查 Java 到授权服务的 HTTPS 连通性。Java 的默认代理选择器可能不会直接采用 `HTTPS_PROXY`。本机已配置可信的 HTTP 代理 `127.0.0.1:1080` 时，可用下面一行替换启动命令。两个参数只影响该 JVM，仍校验 TLS 证书。Codex 子进程从启动环境继承 `HTTPS_PROXY`，仅在已有可信代理时使用。
+
+```powershell
+java "-Dhttps.proxyHost=127.0.0.1" "-Dhttps.proxyPort=1080" -jar .\target\ai-agent-manage-0.1.0-SNAPSHOT.jar "--platform.allowed-origin=http://127.0.0.1:5173"
+```
+
+</details>
+
+## 第一个文本任务
+
+新库预置写作助手 `writer` 和设计助手 `designer`。在默认模型已验证、写作助手已启用的情况下，下面的示例新建无项目会话，关闭本次技能匹配并提交一条会消耗额度的文本任务。
+
+```powershell
+$headers = @{ 'X-Agent-Id' = 'writer' }
+$chat = Invoke-RestMethod -Method Post -Uri "$api/agents/writer/conversations" -ContentType 'application/json' -Body '{"title":"Hello"}'
+$task = Invoke-RestMethod -Method Post -Uri "$api/conversations/$($chat.id)/tasks" -Headers $headers -ContentType 'application/json' -Body '{"input":"Reply with a short greeting.","skills":{"mode":"OFF"}}'
+Invoke-RestMethod -Headers $headers -Uri "$api/tasks/$($task.id)"
+```
+
+提交返回任务 ID。若仍在排队或执行，可稍后重跑最后一行，完成后读取 `GET /api/tasks/{id}/result`。需要实时输出时，先订阅 [`GET /api/events`](docs/api.md#events)。使用本地会话和任务 ID，`X-Agent-Id` 用于核对角色归属，不能代替身份认证。
+
+[接口示例与 cURL](docs/api.md)和[前端接入指南](docs/frontend-integration.md)记录到 P5。项目命令、多步审批、批量验证与技能等后续接口请结合下文链接的控制器查看，旧示例中的命令和文件数量限制已变化。
 
 ## 角色、会话与任务
 
@@ -70,6 +106,44 @@ Start-Process -FilePath $login.authorizationUrl
 - 所有角色共享两个执行名额，验证请求也占一个。同一角色跨会话串行，其他角色可并行。调度器按入队顺序在可执行的角色队首中选取任务。授权或用量受限时保留还在等待的任务，恢复授权并验证成功后继续调度。主动退出授权会取消排队任务。
 - 用 `GET /api/tasks` 筛选和翻页，用 `GET /api/tasks/statistics` 统计同一批任务。任务详情显示等待原因、角色内排位和耗时。用 `GET /api/tasks/{id}/result` 查看原始要求、追加输入和已保存输出。
 
+### 模型与推理强度
+
+- 从 `GET /api/models` 查看可用模型和支持的推理强度，用 `POST /api/models/verify` 验证所选模型。也可[批量验证](src/main/java/com/agent/manage/model/ModelVerificationController.java)，提交到 `POST /api/models/verify-batch` 后通过 `GET /api/models/verification-jobs/{id}` 查询。每个尝试验证的模型都会使用真实推理，服务重启不会重放未完成的作业。
+- 设置的优先级从高到低依次为本次任务、会话、角色、平台、启动配置或模型目录默认值。切换模型且未指定强度时采用新模型的默认强度。任务入队后保留本次配置。
+
+## 项目操作
+
+通过 `POST /api/projects` 登记本机目录，创建会话时指定 `projectId`。切换项目需新建会话。解除登记保留原目录和历史记录。角色偏好与决定在项目间共享，普通经验按项目隔离。交接、续接和监控不会继承源项目权限。
+
+| 操作 | 执行边界 |
+|---|---|
+| 查询项目 | 绑定后模型可直接列目录、按文件名或内容搜索、读取 UTF-8 文本。整文件读取上限 128 KiB，分段读取每次最多 200 行。查询结果可能保留在线程中 |
+| 修改项目文件 | 支持新增、整文件更新和局部替换。每批 1～20 个文件，修改后全文合计不超过 1 MiB。整批审批，执行前核对原文件，逐项写入。中断时可能部分生效，应核对每个文件 |
+| Git 与 Java | 可申请 `java --version`、Git 版本、状态、差异、日志和文件列表等受限命令。也可申请暂存、取消暂存和本地提交。提交前须由同一角色获批暂存目标文件，再获批查看 `git diff --cached`。不提供推送或任意终端 |
+| Maven | 可申请版本查询及 `validate`、`compile`、`test`、`package`、`verify` 等受限离线构建。隔离副本会运行项目代码，请只批准可信项目 |
+
+[项目命令接口](src/main/java/com/agent/manage/project/ProjectExecutionController.java)通过 `GET /api/projects/{id}/capabilities` 返回可用能力。Git 依赖可识别的 Git for Windows 安装。受控 Maven 构建需要 Windows x64、JDK 21、`MAVEN_HOME` 或 JVM 参数 `-Dplatform.maven.home=完整路径`，离线依赖来自数据目录的 `maven/repository`。这项配置只用于平台代为执行的构建。
+
+## 技能管理
+
+- [技能库](src/main/java/com/agent/manage/skill/SkillController.java)分为公共和角色专属两个空间。启用的同名专属技能优先。导入副本后可独立编辑，关联本机目录后编辑或恢复版本会写回原件。解除关联会保留外部原件，删除托管技能会清理托管文件及版本。
+- [提交任务](src/main/java/com/agent/manage/task/TaskController.java)时省略 `skills` 默认使用 `AUTO`。有候选时，自动匹配可能额外调用模型，发送目标及候选 ID、名称和描述。可用 `$名称` 点名，或用 `EXPLICIT` 提交已核对的选择，最多 5 个。使用 `{"skills":{"mode":"OFF"}}` 可关闭本次匹配，已发送到旧线程的内容仍可能保留。
+- 首次执行时确定技能版本，继续原任务沿用该版本。技能正文和按需读取的引用资料可能发给模型。无项目会话仍可使用技能。监控分析不允许申请执行操作。
+- [脚本执行接口](src/main/java/com/agent/manage/skill/SkillExecutionController.java)通过 `GET /api/skills/capabilities` 报告隔离自检和解释器可用性。运行脚本前请核对冻结版本、代码及依赖、解释器、参数、输入副本和输出范围。只批准理解且信任的脚本。
+
+### 审批与继续执行
+
+1. 普通文本中的代码和命令不会直接执行。可操作的 `TEXT` 任务每轮至多提出一项项目操作、专属技能变更或脚本执行申请。也可通过 `POST /api/projects/{id}/commands/preview` 手动创建独立的待审批任务。
+2. 查看申请的用途、影响、验证方法和完整差异或参数。[审批接口](src/main/java/com/agent/manage/approval/ApprovalController.java)按角色和版本核对决定。批准或拒绝技能申请还需 `X-Skill-Review: 1`。要更改项目或技能申请，请拒绝或取消后重新发起。
+3. 批准后检查任务状态、各步骤和执行记录。符合条件的步骤可通过 `POST /api/tasks/{id}/continue` 携带 `approvalId` 继续原任务。选择 `autoContinue` 后最多连续自动继续 5 轮。继续会使用模型额度，新的操作仍须单独审批。
+
+## 文件交付与审批
+
+1. 提交任务时省略 `deliveryType` 即可继续纯文本对话。需要保存时选择 `MARKDOWN_FILE` 或 `TEXT_FILE`，并提供相应的 `.md` 或 `.txt` 文件名。模型仍以只读方式生成文本，无法自行批准或写入文件。
+2. 正文生成后任务变为 `WAITING_APPROVAL`，释放模型名额，同角色后续任务继续排队。按 `approvalId` 打开详情，核对版本、正文、目标路径、字节数、摘要和影响范围。改动范围会创建新审批，旧版本失效。拒绝或取消会保留对话和原始输出，不写文件。
+3. 同意保存平台文件时只提交当前整数 `version`。后端进入 `SAVING` 后不可取消，仅向本角色的 `agents/<角色>/artifacts/<任务>/<文件名>` 写入 UTF-8 文件，不覆盖已有文件。相同决定可重复查询结果。检查 `taskStatus=COMPLETED` 及 `artifactId` 后再下载，批准成功本身不代表保存成功。
+4. 结果接口保留原始模型输出与历次操作，最终正文以获批版本为准。读取和下载时核对实际文件，文件丢失、被改动或路径异常时拒绝下载。详见[审批接口](docs/api.md#approvals)和[产物接口](docs/api.md#artifacts)。
+
 ## 经验与任务续接
 
 1. 对已完成的任务[保存一份经验草稿](docs/api.md#experiences)，填写采纳情况、实际结果和结论。核对后用经验 ID 和版本确认。更正后重新确认，删除后停止后续注入。旧会话中已发给模型的内容不会被追溯删除。
@@ -77,13 +151,6 @@ Start-Process -FilePath $login.authorizationUrl
 3. 通过[结构化进度接口](docs/api.md#checkpoints)保存完成步骤、待决定事项和下一步。旧版进度摘要单独保存。后续任务默认只沿用本会话中截至该任务的最近进度。目标、错误与交付物始终按当前任务读取。
 4. 原线程恢复失败时，先检查最近进度和文件。对已完成、已失败或已中断的非监控任务，可[预览选定材料并确认续接](docs/api.md#continuations)。每个源任务只保留最近一份 5 分钟有效的预览。更新进度、变更交付物或重启后重新预览，过期不会自动确认。
 5. 确认后在同一角色的新会话创建任务。它使用 `sourceType=USER` 和非空的续接 `sourceId`，不复制旧会话全文、审批权限或未选中的历史材料。重复确认返回既有记录，不重新调用模型。原任务需要人工核对时先处理核对，等待审批时先处理审批。原 `/resume` 仍只用于恢复重启暂停的队列。
-
-## 文件交付与审批
-
-1. 提交任务时省略 `deliveryType` 即可继续纯文本对话。需要保存时选择 `MARKDOWN_FILE` 或 `TEXT_FILE`，并提供相应的 `.md` 或 `.txt` 文件名。模型仍以只读方式生成文本，无法自行批准或写入文件。
-2. 正文生成后任务变为 `WAITING_APPROVAL`，释放模型名额，同角色后续任务继续排队。按 `approvalId` 打开详情，核对版本、正文、目标路径、字节数、摘要和影响范围。改动范围会创建新审批，旧版本失效。拒绝或取消会保留对话和原始输出，不写文件。
-3. 同意时只提交当前整数 `version`。后端进入 `SAVING` 后不可取消，仅向本角色的 `agents/<角色>/artifacts/<任务>/<文件名>` 写入 UTF-8 文件，不覆盖已有文件。相同决定可重复查询结果。检查 `taskStatus=COMPLETED` 及 `artifactId` 后再下载，批准成功本身不代表保存成功。
-4. 结果接口保留原始模型输出与历次操作，最终正文以获批版本为准。读取和下载时核对实际文件，文件丢失、被改动或路径异常时拒绝下载。详见[审批接口](docs/api.md#approvals)和[产物接口](docs/api.md#artifacts)。
 
 ## 本地监控与策略建议
 
@@ -109,29 +176,52 @@ Start-Process -FilePath $login.authorizationUrl
 - `data/platform.db` 保存角色、记忆、任务、对话及账号映射。凭据列用当前 Windows 用户的 DPAPI 保护。普通对话、偏好和进度以明文存放在本机，提交时会随有关上下文发送给模型。审批正文、通知、审计记录和交付文件也保存在本机，备份时一并保护。
 - `agents/<角色>/codex-home` 和 `workspace` 分角色存放 Codex 会话和工作目录。不要只备份数据库而丢弃原始线程。关闭服务后再备份整个运行数据目录，不要提交到 Git。
 - 用户主动录入偏好和决定，模型不会自动改写。删除偏好会停止后续注入，但原线程可能留有历史原文。新会话不带入原会话消息或进度。
-- 无项目会话仅开放文本交互。项目会话只接受本轮对应的受控工具请求，原生终端和原生文件操作始终关闭。文件及命令由后端在审批后执行。关闭 SSE 不取消任务。进程空闲 10 分钟后可回收，再次执行时恢复原线程。恢复失败时不自动创建替代会话。运行日志在 `logs/platform.log`。
+- `skills/` 保存技能相关文件，`skills/executions/` 和 `command-logs/` 可含脚本输出与命令日志，运行日志位于 `logs/platform.log`。项目和关联技能的原目录需要另行备份。请勿公开数据库、运行目录、备份或未脱敏的日志。
+- Codex 原生终端和原生写入工具关闭。无项目会话没有项目工具。关闭 SSE 不取消任务。进程空闲 10 分钟后可回收，再次执行时恢复原线程，恢复失败时不自动新建替代会话。
 - 重启前的 `QUEUED` 任务保留原排位并标记 `restartPaused=true`。逐条调用 `POST /api/tasks/{id}/resume` 恢复，或调用中断接口取消。暂停的队首仍阻挡同一角色的后续任务。
-- 重启时仍为 `RUNNING`、`INTERRUPTING` 的任务转为 `PENDING_REVIEW`。先查看结果和进度，再通过 `POST /api/tasks/{id}/review` 人工标记为已完成或已中断。核对保留异常原因和原结束时间，不重新调用模型。文件任务无法通过人工核对直接标记完成。
-- 等待审批的任务重启后仍需原版本确认。项目操作在执行中断后转为待核对。平台产物保存中断时仅核验目标文件，内容匹配才补记产物和完成状态。缺失或不一致则转为待核对，不自动重写。
+- 重启时仍为 `RUNNING`、`INTERRUPTING` 的任务转为 `PENDING_REVIEW`。先查看结果和进度，再通过 `POST /api/tasks/{id}/review` 人工标记为已完成或已中断。核对保留异常原因和原结束时间，不重新调用模型。文件交付或技能操作未经核验时，不能人工标记完成。
+- 等待审批的任务重启后仍需原版本确认。项目或技能操作在执行中断后转为待核对，不会自动重做。平台产物保存中断时仅核验目标文件，内容匹配才补记产物和完成状态。缺失或不一致则转为待核对，不自动重写。
+
+## 升级与回退
+
+1. 在旧服务中处理活动任务，停服后备份整个数据目录，并限制备份访问权限。旧版 P0 不识别后续版本的目录锁。
+2. 可在独立副本上加 `--platform.data-dir=副本完整路径` 和 `--server.port=17862` 试升。只核对本地数据，避免副本与正式库分别续期同一份凭据。
+3. [数据库迁移](src/main/java/com/agent/manage/config/DatabaseMigration.java)将已识别的 P0～P6 库依次升级到 SQLite `user_version=7`，空库直接初始化到版本 7。迁移在事务中核对结构和外键，失败时回滚并停止启动。
+4. 核对授权、角色、会话、任务、技能和消息中心。没有项目绑定的旧会话仍保持无项目模式。旧版未记录模型的排队任务在手动恢复时确定模型，必要时重新验证具体模型。旧任务不会自动补选技能，也不会自动生成经验或续接请求。
+5. 回退前先停服，另存升级后的数据，再用旧程序和整份旧备份恢复。旧程序不得直接打开新库，旧备份不包含升级后的新记录和文件。
 
 ## 验收
 
-普通 Maven 测试覆盖本地数据、OAuth 校验、模拟回执和任务控制。真实 CLI 协议测试需要显式指定程序。测试用占位凭据和本机模拟 Responses 服务，不消耗套餐额度。
+用 `mvn test` 运行常规测试。`pom.xml` 的默认报告路径使用 D 盘，下例可指定其他位置。请在同一 PowerShell 窗口中使用独立、可写且不含空格的仓库外目录。
 
 ```powershell
-$exe = Get-ChildItem "$env:APPDATA\npm\node_modules\@openai\codex" -Filter codex.exe -File -Recurse | Select-Object -First 1
-mvn test "-Dcodex.smoke.path=$($exe.FullName)" "-Dtest.report.dir=$report\surefire" "-DargLine=-Djava.io.tmpdir=$report\tmp"
+$reportRoot = Read-Host '输入测试报告根目录的绝对路径'
+$report = Join-Path $reportRoot "ai-agent-manage\$(Get-Date -Format yyyyMMdd-HHmmss)-tests"
+New-Item -ItemType Directory -Path "$report\tmp" -Force
+mvn test "-Dtest.report.dir=$report\surefire" "-DargLine=-Djava.io.tmpdir=$report\tmp"
 ```
 
-隔离接口验收可在上面 Maven 命令增加 `"-Dp5.report.dir=$report/api"`，使用全新目录。测试只在随机回环端口运行，使用模拟授权与模型，真实读写限于测试项目。提供 `"-Dcodex.smoke.path=本机codex.exe完整路径"` 还可用真实 CLI 和本机模拟 Responses 检查目录、工具及每轮参数。
+按需在上述 Maven 命令中加入以下参数。每次使用新的报告目录，避免与个人项目或正式数据混用。
 
-P5 验收建议使用专门的测试角色和会话。用隔离目录演练迁移失败、异常重启和删除，避免影响个人数据。真实推理步骤会消耗套餐用量。
+| 可选参数 | 检查内容 |
+|---|---|
+| `"-Dcodex.smoke.path=本机codex.exe完整路径"` | 使用真实 CLI、占位凭据和本机模拟 Responses 服务检查协议、工具和轮次参数 |
+| `"-Dp5.report.dir=$report\api"` | 使用模拟授权和模型，在本机随机端口检查项目接口及审批 |
+| `"-Dp6.maven.probe=$report\maven"` | 在 Windows 上检查受限 Maven 执行环境 |
+| `"-Dp7.report.dir=$report\skills"` | 检查技能接入和脚本隔离，涉及本机运行环境探测 |
+
+<details>
+<summary>手工回归清单（含真实推理、重启与恢复）</summary>
+
+请使用测试角色、独立数据目录和无敏感内容的临时项目。真实推理会消耗套餐用量。表内数值为验收目标。
 
 | 场景 | 操作及判定 |
 |---|---|
 | 项目 | 选择两个项目查看同名文件，验证越界和敏感文件读取被拒，移除登记后原文件不变 |
 | 模型与强度 | 按模型分别验证，检查同一会话临时覆盖与恢复、非法组合、排队和重启快照 |
 | 项目审批 | 分别拒绝和批准文件或命令，核对文件内容冲突、重复批准及异常重启不重放 |
+| 多文件变更 | 核对逐项差异、审批后冲突和部分写入时的记录。只在临时仓库验证暂存、查看暂存差异和本地提交的顺序 |
+| 技能 | 检查同名专属技能的优先级、关闭匹配、排队后版本变更、脚本拒绝和中断后人工核对 |
 | 经验 | 创建草稿、确认、修改、拒绝旧版本、再次确认及删除，核对后续新会话中的经验和角色隔离 |
 | 结构化进度 | 保存完成步骤及待决定事项，再修改旧摘要。重启后检查进度和产物，另开普通会话应无旧步骤 |
 | 任务续接 | 在隔离副本演练原线程失败、授权失效和进度变化。只确认所选材料，重复确认复用同一任务，文件交付重新审批 |
@@ -142,7 +232,7 @@ P5 验收建议使用专门的测试角色和会话。用隔离目录演练迁�
 | 文件审批 | 提交文件任务，核对审批前无文件。拒绝后保留输出。另一任务修改范围后批准旧版本应返回 409，并发批准新版只产生一个文件和一条完成通知 |
 | 交付和恢复 | 核对文件字节及摘要，在隔离目录移走或修改后下载应返回 409。模拟保存中断，分别验证内容一致、缺失两种恢复分支 |
 | 消息 | 观察待审批和结束事件，按角色筛选未读再标记已读。仅在隔离环境开启系统提醒，检查投递状态，重启后没有重发 |
-| 升级 | 在 P0～P3 副本启动，核对原表历史信息与线程，重复启动没有重复数据。不支持的结构拒绝升级，迁移失败时保留原库 |
+| 升级 | 在 P0～P6 副本启动，核对原表历史信息与线程，重复启动没有重复数据。不支持的结构拒绝升级，迁移失败时保留原库 |
 | 角色与记忆 | 新建三个角色，其中两个同名，检查 ID 不同。分别保存偏好，验证互不串用。修改资料、筛选、停用再启用，历史应完整 |
 | 会话 | 改名并归档，检查默认列表隐藏、归档列表可见，仍可读取消息，提交返回 409。取消归档后检查线程不变，跨角色读取返回 404 |
 | 调度 | 五个角色各提交一个任务，再给同一角色追加两个排队任务。核对同时执行不超过两个，同角色严格串行，等待原因和排位随执行更新 |
@@ -152,11 +242,13 @@ P5 验收建议使用专门的测试角色和会话。用隔离目录演练迁�
 | 删除 | 只对专用测试角色预览。核对影响范围，验证过期或失效标识拒绝删除。用新预览确认后，列表、明细和统计均隐藏该角色，其他角色不受影响 |
 | 授权和事件 | 验证套餐、用量受限及重新验证，核对已入队任务状态。断开 SSE 再连接，按任务 ID 补读消息和当前进度 |
 
-继续回归 P0 双角色场景。
+双角色回归用例
 
 | 用例 | 操作及判定 |
 |---|---|
 | A1 | 授权并调用模型验证，实际返回随机标记且状态为 READY |
 | A2 | 两个角色分别发起带不同标记的长文本任务。收到两路增量后向写作助手追加并中断，核对写作为 INTERRUPTED、设计为 COMPLETED，实际执行区间重叠 |
-| A3 | 各自保存不同偏好、进度，在原对话另留随机标记。停止后端再启动，分别续聊，核对原线程、标记和进度。新会话只带入本角色记忆，另一角色读取原消息应返回 404 |
+| A3 | 各自保存不同偏好、进度，在原对话另留随机标记。停止后端再启动，分别续聊，核对原线程、标记和进度。新会话可使用本角色的记忆和适用经验，另一角色读取原消息应返回 404 |
 | A4 | 核对拒绝授权、凭据刷新、额度不足、断流、异常重启、排队取消、重复结束和审批拒绝。模拟结果和真实套餐验证分别记录 |
+
+</details>
